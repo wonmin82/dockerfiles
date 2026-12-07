@@ -7,6 +7,8 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 RUN --mount=type=bind,source=scripts/install-packages.sh,target=/tmp/install-packages.sh \
     bash /tmp/install-packages.sh bootstrap
+# Keep bootstrap and unminimize in distinct, independently cleaned cache layers.
+# hadolint ignore=DL3059
 RUN --mount=type=bind,source=scripts/install-packages.sh,target=/tmp/install-packages.sh \
     bash /tmp/install-packages.sh prerequisites
 
@@ -42,5 +44,5 @@ WORKDIR /home/developer
 EXPOSE 22/tcp
 # sshd starts as root for host keys and privilege separation. AllowUsers limits logins to developer.
 # hadolint ignore=DL3002
-USER root
+USER 0:0
 ENTRYPOINT ["/usr/local/sbin/dockerfiles-entrypoint"]
