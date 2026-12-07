@@ -86,6 +86,7 @@ HELP
   cat <<'HELP'
   --ubuntu VERSION    26.04 (default) or 24.04
   --platform PLATFORM linux/arm64 or linux/amd64 (default: Engine native)
+  --user USERNAME     Development account and group (default: developer)
   --uid UID           Developer UID (default: 1000)
   --gid GID           Developer GID (default: 1000)
 HELP
@@ -154,21 +155,25 @@ valid_bind() {
 }
 
 get_image() {
-  local ids record actual_platform managed actual_ubuntu actual_arch actual_uid actual_gid revision
+  local ids record actual_platform managed actual_ubuntu actual_arch actual_uid actual_gid revision actual_user
   image_id=
   ids=$("${docker[@]}" image ls --no-trunc --quiet --filter "reference=$image_tag")
   [[ -n $ids ]] || return 0
   [[ $ids =~ ^sha256:[0-9a-f]{64}$ ]] || die "Unexpected image listing for $image_tag."
   record=$("${docker[@]}" image inspect --format "{{.Id}}|{{.Os}}/{{.Architecture}}|$label_fields" "$image_tag")
-  IFS='|' read -r image_id actual_platform managed actual_ubuntu actual_arch actual_uid actual_gid revision <<<"$record"
+  IFS='|' read -r image_id actual_platform managed actual_ubuntu actual_arch actual_uid actual_gid revision actual_user <<<"$record"
   [[ $record != *$'\n'* && $ids == "$image_id" && $actual_platform == "$platform" &&
     $managed == true && $actual_ubuntu == "$ubuntu" && $actual_arch == "$arch" &&
     $actual_uid == "$uid" && $actual_gid == "$gid" && $revision =~ ^[0-9a-f]{40}$ ]] ||
     die "Refusing image tag $image_tag with mismatched identity or ownership."
+  [[ -n $actual_user ]] ||
+    die "Image $image_tag lacks the development user label. Back up its containers and migrate the legacy tag before rebuilding. See README.md."
+  [[ $actual_user == "$username" ]] ||
+    die "Image $image_tag has a development user label that does not match '$username'."
 }
 
 get_container() {
-  local ids record name hostname managed actual_ubuntu actual_arch actual_uid actual_gid revision
+  local ids record name hostname managed actual_ubuntu actual_arch actual_uid actual_gid revision actual_user
   local name_pattern=${container_name//./[.]}
   container_id=
   container_image=
@@ -178,12 +183,16 @@ get_container() {
   [[ $ids =~ ^[0-9a-f]{64}$ ]] || die "Unexpected container listing for $container_name."
   record=$("${docker[@]}" container inspect \
     --format "{{.Name}}|{{.Config.Hostname}}|{{.Image}}|{{.State.Status}}|$label_fields" "$ids")
-  IFS='|' read -r name hostname container_image container_state managed actual_ubuntu actual_arch actual_uid actual_gid revision <<<"$record"
+  IFS='|' read -r name hostname container_image container_state managed actual_ubuntu actual_arch actual_uid actual_gid revision actual_user <<<"$record"
   [[ $record != *$'\n'* && $name == "/$container_name" && $hostname == "$container_name" &&
     $container_image =~ ^sha256:[0-9a-f]{64}$ && -n $container_state &&
     $managed == true && $actual_ubuntu == "$ubuntu" && $actual_arch == "$arch" &&
     $actual_uid == "$uid" && $actual_gid == "$gid" && $revision =~ ^[0-9a-f]{40}$ ]] ||
     die "Refusing container $container_name with mismatched identity or ownership."
+  [[ -n $actual_user ]] ||
+    die "Container $container_name lacks the development user label. Back up its data and recreate it from a rebuilt image. See README.md."
+  [[ $actual_user == "$username" ]] ||
+    die "Container $container_name has a development user label that does not match '$username'."
   container_id=$ids
 }
 
@@ -195,6 +204,13 @@ require_container() {
 require_running() {
   require_container
   [[ $container_state == running ]] || die "Container $container_name is $container_state. Run start first."
+  local account actual_user actual_uid actual_gid actual_home actual_shell
+  account=$("${docker[@]}" container exec --user "$username:$username" "$container_id" /usr/bin/getent passwd "$username") ||
+    die "Cannot verify account '$username' in $container_name."
+  IFS=: read -r actual_user _ actual_uid actual_gid _ actual_home actual_shell <<<"$account"
+  [[ $account != *$'\n'* && $actual_user == "$username" && $actual_uid == "$uid" &&
+    $actual_gid == "$gid" && $actual_home == "$dev_home" && $actual_shell == /bin/zsh ]] ||
+    die "Account '$username' in $container_name does not match the selected environment."
 }
 
 build_image() (
@@ -211,7 +227,7 @@ build_image() (
   unset BUILDX_BUILDER
   export DOCKER_BUILDKIT=1
   "${build[@]}" --platform "$platform" --tag "$image_tag" \
-    --build-arg "UBUNTU_VERSION=$ubuntu" --build-arg "DEV_UID=$uid" \
+    --build-arg "UBUNTU_VERSION=$ubuntu" --build-arg "DEV_USER=$username" --build-arg "DEV_UID=$uid" \
     --build-arg "DEV_GID=$gid" --build-arg "DOTFILES_REVISION=$revision" "$repo_dir"
 )
 
@@ -296,7 +312,7 @@ create_container() (
   raw_id=$("${command[@]}" "$image_id")
   [[ $raw_id =~ ^[0-9a-f]{64}$ ]] || die 'Docker create did not return a full container ID.'
   created=$raw_id
-  "${docker[@]}" cp "$temp/key" "$created:/etc/ssh/authorized_keys/developer" ||
+  "${docker[@]}" cp "$temp/key" "$created:/etc/ssh/authorized_keys/$username" ||
     die "Cannot copy the public key into $container_name."
   created=
   printf 'Created %s (%s). Run start to launch sshd.\n' "$container_name" "$raw_id"
@@ -324,7 +340,7 @@ connect_ssh() {
   [[ -n $target ]] || die "No published TCP port for SSH on $container_name."
 
   local -a command=(ssh -F /dev/null -S none "$agent" -o StrictHostKeyChecking=ask
-    -o UpdateHostKeys=no -o PreferredAuthentications=publickey -p "$target_port" -l developer)
+    -o UpdateHostKeys=no -o PreferredAuthentications=publickey -p "$target_port" -l "$username")
   if [[ -n $identity ]]; then
     [[ -f $identity && -r $identity ]] || die "Cannot read SSH identity file: $identity"
     command+=(-i "$identity" -o IdentitiesOnly=yes)
@@ -335,6 +351,8 @@ connect_ssh() {
 show_status() {
   get_image
   get_container
+  printf 'Ubuntu: %s\nArchitecture: %s\nUser: %s\nUID: %s\nGID: %s\nHome: %s\n' \
+    "$ubuntu" "$platform" "$username" "$uid" "$gid" "$dev_home"
   printf 'Image %s: %s\n' "$image_tag" "${image_id:-absent}"
   printf 'Container %s: %s\n' "$container_name" "${container_state:-absent}"
   if [[ -n $container_id ]]; then
@@ -359,8 +377,8 @@ remove_container() {
   mounts=$("${docker[@]}" container inspect \
     --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/workspace")}}{{printf "%q" .Source}}{{end}}{{end}}' \
     "$container_id")
-  printf 'Removing %s deletes its writable layer: local source, Git repos, history, Atuin data, settings, packages, and runtimes.\n' \
-    "$container_name" >&2
+  printf 'Removing %s deletes its writable layer, including %s and any local source, Git repos, history, Atuin data, settings, packages, and runtimes.\n' \
+    "$container_name" "$dev_home" >&2
   if [[ -n $mounts ]]; then
     printf 'Files in the host workspace %s mounted at /workspace are preserved.\n' "$mounts" >&2
   fi
@@ -753,6 +771,8 @@ colima_main() (
 docker_main() (
   local operation=$1
   shift
+  repo_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+  local username='' dev_home identity_suffix='' option
   ubuntu=26.04
   platform=
   uid=1000
@@ -772,6 +792,13 @@ docker_main() (
         need_value "$@"
         [[ -z $context ]] || die "Duplicate option: $option"
         context=$2
+        shift 2
+        ;;
+      --user)
+        need_value "$@"
+        [[ -z $username ]] || die 'Duplicate option: --user'
+        bash "$repo_dir/scripts/setup.sh" validate-user "$2"
+        username=$2
         shift 2
         ;;
       --ubuntu | --platform | --uid | --gid)
@@ -836,6 +863,19 @@ docker_main() (
     esac
   done
 
+  username=${username:-developer}
+  dev_home=/home/$username
+  if [[ $username != developer ]]; then
+    identity_suffix=-user-$username-u$uid-g$gid
+  elif [[ $uid != 1000 || $gid != 1000 ]]; then
+    identity_suffix=-u$uid-g$gid
+  fi
+  # Both supported architecture suffixes have the same width. The Linux hostname
+  # limit applies to the whole generated name, including the repository prefix.
+  local longest_name=docker-ubuntu-$ubuntu-arm64$identity_suffix
+  (("${#longest_name}" <= 64)) ||
+    die 'The container hostname would exceed 64 bytes. Use a shorter username or UID/GID.'
+
   command -v docker >/dev/null || die 'Docker CLI is required.'
   local host_os native endpoint
   host_os=$(uname -s)
@@ -881,17 +921,14 @@ docker_main() (
     esac
   fi
 
-  suffix=$ubuntu-$arch
-  if [[ $uid != 1000 || $gid != 1000 ]]; then
-    suffix+=-u$uid-g$gid
-  fi
+  suffix=$ubuntu-$arch$identity_suffix
   image_tag=docker-ubuntu:$suffix
   container_name=docker-ubuntu-$suffix
-  repo_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
   label=io.github.wonmin82.dockerfiles
   label_fields="{{index .Config.Labels \"$label.managed\"}}|{{index .Config.Labels \"$label.ubuntu\"}}"
   label_fields+="|{{index .Config.Labels \"$label.architecture\"}}|{{index .Config.Labels \"$label.uid\"}}"
   label_fields+="|{{index .Config.Labels \"$label.gid\"}}|{{index .Config.Labels \"$label.dotfiles-revision\"}}"
+  label_fields+="|{{index .Config.Labels \"$label.user\"}}"
 
   case $operation in
     build) build_image ;;
@@ -922,7 +959,8 @@ docker_main() (
     ssh) connect_ssh ;;
     shell)
       require_running
-      exec_command=("${docker[@]}" container exec -i --user developer --workdir /home/developer)
+      exec_command=("${docker[@]}" container exec -i --user "$username:$username" --workdir "$dev_home"
+        --env "HOME=$dev_home" --env "USER=$username" --env "LOGNAME=$username")
       if [[ -t 0 && -t 1 ]]; then
         exec_command+=(-t)
       fi

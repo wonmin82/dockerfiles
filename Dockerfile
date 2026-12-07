@@ -18,21 +18,23 @@ RUN --mount=type=bind,source=scripts/install-packages.sh,target=/tmp/install-pac
     bash /tmp/install-packages.sh development "${LLVM_VERSION}"
 
 COPY scripts/setup.sh /usr/local/lib/dockerfiles/setup.sh
-ARG DEV_UID=1000
-ARG DEV_GID=1000
-RUN bash /usr/local/lib/dockerfiles/setup.sh account "${DEV_UID}" "${DEV_GID}" "${LLVM_VERSION}"
-ENV LANG=en_US.UTF-8 TZ=Asia/Seoul
-
 ARG TARGETARCH
 RUN bash /usr/local/lib/dockerfiles/setup.sh tools "${TARGETARCH}"
 
+ARG DEV_USER=developer
+ARG DEV_UID=1000
+ARG DEV_GID=1000
+RUN bash /usr/local/lib/dockerfiles/setup.sh account "${DEV_USER}" "${DEV_UID}" "${DEV_GID}" "${LLVM_VERSION}"
+ENV LANG=en_US.UTF-8 TZ=Asia/Seoul
+
 ARG DOTFILES_REVISION
-RUN bash /usr/local/lib/dockerfiles/setup.sh dotfiles "${DOTFILES_REVISION:-}"
+RUN bash /usr/local/lib/dockerfiles/setup.sh dotfiles "${DEV_USER}" "${DOTFILES_REVISION:-}"
 
 ARG UBUNTU_VERSION
 LABEL io.github.wonmin82.dockerfiles.managed="true" \
     io.github.wonmin82.dockerfiles.ubuntu="${UBUNTU_VERSION}" \
     io.github.wonmin82.dockerfiles.architecture="${TARGETARCH}" \
+    io.github.wonmin82.dockerfiles.user="${DEV_USER}" \
     io.github.wonmin82.dockerfiles.uid="${DEV_UID}" \
     io.github.wonmin82.dockerfiles.gid="${DEV_GID}" \
     io.github.wonmin82.dockerfiles.dotfiles-revision="${DOTFILES_REVISION}"
@@ -40,9 +42,10 @@ LABEL io.github.wonmin82.dockerfiles.managed="true" \
 COPY config/sshd.conf /etc/ssh/sshd_config
 COPY scripts/public-key.sh /usr/local/lib/dockerfiles/public-key.sh
 COPY scripts/entrypoint.sh /usr/local/sbin/dockerfiles-entrypoint
-WORKDIR /home/developer
+RUN bash /usr/local/lib/dockerfiles/setup.sh ssh "${DEV_USER}" "${DEV_UID}" "${DEV_GID}"
+WORKDIR /home/${DEV_USER}
 EXPOSE 22/tcp
-# sshd starts as root for host keys and privilege separation. AllowUsers limits logins to developer.
+# sshd starts as root for host keys and privilege separation. AllowUsers limits logins to the built account.
 # hadolint ignore=DL3002
 USER 0:0
 ENTRYPOINT ["/usr/local/sbin/dockerfiles-entrypoint"]

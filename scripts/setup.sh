@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs only in image build layers, after system packages are installed.
+# Account changes and installation run only in image build layers.
 set -euo pipefail
 
 die() {
@@ -7,25 +7,53 @@ die() {
   exit 1
 }
 
-setup_account() {
-  local uid=$1 gid=$2 major=$3
-  local existing_user existing_group users_of_group command target
-  local account_regex='^ubuntu:[^:]*:1000:1000:[^:]*:/home/ubuntu:/bin/(ba)?sh$'
+validate_username() {
+  local LC_ALL=C
+  [[ $1 =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
+    die 'Username must match ^[a-z_][a-z0-9_-]{0,31}$.'
+  case $1 in
+    root | daemon | bin | sys | sync | games | man | lp | mail | news | uucp | proxy | www-data | backup | list | irc | nobody) ;;
+    _apt | _sshd | sshd | systemd-network | systemd-timesync | messagebus | syslog | uuidd) ;;
+    adm | tty | disk | kmem | dialout | cdrom | floppy | tape | sudo | audio | dip | operator | src | shadow | utmp | video | sasl | plugdev | staff | users | nogroup) ;;
+    *) return 0 ;;
+  esac
+  die "Username '$1' is reserved for an Ubuntu system account or group."
+}
+
+validate_ids() {
   local value
-  for value in "$uid" "$gid"; do
+  for value in "$@"; do
     if [[ ! $value =~ ^[1-9][0-9]{0,9}$ ]] || ((value > 4294967294)); then
       die "UID and GID must be nonzero decimal IDs: $value"
     fi
   done
-  if getent passwd developer >/dev/null || getent group developer >/dev/null; then
-    die 'The developer user or group already exists.'
-  fi
-  [[ ! -e /home/developer && ! -L /home/developer ]] || die '/home/developer already exists.'
+}
 
+setup_account() {
+  local username=$1 uid=$2 gid=$3 major=$4 home sudoers_file
+  local named_user named_group existing_user existing_group users_of_group command target
+  local account_regex='^ubuntu:[^:]*:1000:1000:[^:]*:/home/ubuntu:/bin/(ba)?sh$'
+  validate_username "$username"
+  validate_ids "$uid" "$gid"
+  home=/home/$username
+  sudoers_file=/etc/sudoers.d/$username
+  [[ ! -e $sudoers_file && ! -L $sudoers_file ]] || die "Sudoers file $sudoers_file already exists."
+
+  named_user=$(getent passwd "$username") || [[ $? == 2 ]] || die 'User name lookup failed.'
+  named_group=$(getent group "$username") || [[ $? == 2 ]] || die 'Group name lookup failed.'
   existing_user=$(getent passwd "$uid") || [[ $? == 2 ]] || die 'UID lookup failed.'
   existing_group=$(getent group "$gid") || [[ $? == 2 ]] || die 'GID lookup failed.'
+  if [[ -n $named_user && ($username != ubuntu || $named_user != "$existing_user") ]]; then
+    die "User '$username' already exists and cannot be reused for UID $uid."
+  fi
+  if [[ -n $named_group && ($username != ubuntu || $named_group != "$existing_group") ]]; then
+    die "Group '$username' already exists and cannot be reused for GID $gid."
+  fi
+
   if [[ -n $existing_user ]]; then
     [[ $existing_user =~ $account_regex ]] || die "UID $uid belongs to an unexpected account."
+    [[ $(getent group ubuntu) == ubuntu:x:1000: ]] ||
+      die 'The Ubuntu account has an unexpected primary group.'
     [[ ! -L /home/ubuntu && (! -e /home/ubuntu || -d /home/ubuntu) ]] ||
       die 'The Ubuntu account has an unexpected home directory.'
     if [[ -d /home/ubuntu ]]; then
@@ -33,27 +61,32 @@ setup_account() {
         die 'The Ubuntu home directory has unexpected ownership.'
     fi
   fi
+  if [[ $username != ubuntu || -z $existing_user ]]; then
+    [[ ! -e $home && ! -L $home ]] || die "Home directory $home already exists."
+  fi
+
   if [[ -n $existing_group ]]; then
     [[ $existing_group == ubuntu:x:1000: ]] || die "GID $gid belongs to an unexpected or shared group."
     users_of_group=$(getent passwd | awk -F: -v gid="$gid" '$4 == gid {print $1}')
     if [[ -n $users_of_group && ($users_of_group != ubuntu || -z $existing_user) ]]; then
       die "GID $gid is in use by a retained account. Select an unused --gid."
     fi
-    groupmod --new-name developer ubuntu
+    if [[ $username != ubuntu ]]; then groupmod --new-name "$username" ubuntu; fi
   else
-    groupadd --gid "$gid" developer
+    groupadd --gid "$gid" "$username"
   fi
 
   if [[ -n $existing_user ]]; then
-    usermod --login developer --home /home/developer --move-home --gid developer \
-      --groups '' --shell /bin/zsh --password '*' --expiredate '' ubuntu
+    local -a update=(usermod --gid "$username" --groups '' --shell /bin/zsh --password '*' --expiredate '')
+    if [[ $username != ubuntu ]]; then update+=(--login "$username" --home "$home" --move-home); fi
+    "${update[@]}" ubuntu
   else
-    useradd --uid "$uid" --gid developer --create-home --home-dir /home/developer \
-      --shell /bin/zsh --password '*' developer
+    useradd --uid "$uid" --gid "$username" --create-home --home-dir "$home" \
+      --shell /bin/zsh --password '*' "$username"
   fi
-  install -d -o developer -g developer -m 0750 /home/developer
-  printf 'developer ALL=(ALL:ALL) NOPASSWD: ALL\n' >/etc/sudoers.d/developer
-  chmod 0440 /etc/sudoers.d/developer
+  install -d -o "$username" -g "$username" -m 0750 "$home"
+  printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$username" >"$sudoers_file"
+  chmod 0440 "$sudoers_file"
   visudo -cf /etc/sudoers
   install -d -o root -g root -m 0755 /etc/ssh/authorized_keys
 
@@ -116,8 +149,9 @@ setup_tools() {
 }
 
 setup_dotfiles() {
-  local revision=$1 checkout=/opt/dotfiles actual
+  local username=$1 revision=$2 checkout=/opt/dotfiles actual
   local origin=https://github.com/wonmin82/dotfiles.git
+  validate_username "$username"
   [[ $revision =~ ^[0-9a-f]{40}$ ]] ||
     die 'Missing or invalid DOTFILES_REVISION. Use scripts/docker-env.sh build.'
   git init -q "$checkout"
@@ -130,16 +164,27 @@ setup_dotfiles() {
   local -a environment=(env -i "PATH=$PATH" "LANG=$LANG")
   "${environment[@]}" HOME=/root USER=root LOGNAME=root \
     bash ./install-ubuntu-config.sh --system --force </dev/null
-  local -a as_developer=(runuser -u developer -- "${environment[@]}"
-    HOME=/home/developer USER=developer LOGNAME=developer bash)
-  "${as_developer[@]}" ./install-ubuntu-config.sh --force </dev/null
-  "${as_developer[@]}" ./install-vim-config.sh --force </dev/null
-  "${as_developer[@]}" ./install-zsh-config.sh --force </dev/null
+  local -a as_user=(runuser -u "$username" -- "${environment[@]}"
+    "HOME=/home/$username" "USER=$username" "LOGNAME=$username" bash)
+  "${as_user[@]}" ./install-ubuntu-config.sh --force </dev/null
+  "${as_user[@]}" ./install-vim-config.sh --force </dev/null
+  "${as_user[@]}" ./install-zsh-config.sh --force </dev/null
+}
+
+setup_ssh() {
+  local username=$1 uid=$2 gid=$3
+  validate_username "$username"
+  validate_ids "$uid" "$gid"
+  printf '\nAllowUsers %s\n' "$username" >>/etc/ssh/sshd_config
+  sed -i -e "s/@DEV_USER@/$username/" -e "s/@DEV_UID@/$uid/" -e "s/@DEV_GID@/$gid/" \
+    /usr/local/sbin/dockerfiles-entrypoint
 }
 
 case ${1:-} in
-  account) setup_account "${2:?Missing UID}" "${3:?Missing GID}" "${4:?Missing LLVM major}" ;;
+  validate-user) validate_username "${2:-}" ;;
+  account) setup_account "${2:?Missing username}" "${3:?Missing UID}" "${4:?Missing GID}" "${5:?Missing LLVM major}" ;;
   tools) setup_tools "${2:?Missing target architecture}" ;;
-  dotfiles) setup_dotfiles "${2:-}" ;;
-  *) die 'Expected account, tools, or dotfiles.' ;;
+  dotfiles) setup_dotfiles "${2:?Missing username}" "${3:-}" ;;
+  ssh) setup_ssh "${2:?Missing username}" "${3:?Missing UID}" "${4:?Missing GID}" ;;
+  *) die 'Expected validate-user, account, tools, dotfiles, or ssh.' ;;
 esac

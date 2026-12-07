@@ -105,6 +105,7 @@ Pass these selectors after every command for the same environment.
 | --- | --- |
 | `--ubuntu VERSION` | `26.04` or `24.04` |
 | `--platform PLATFORM` | `linux/arm64` or `linux/amd64` |
+| `--user USERNAME` | Development account and primary group name, default `developer` |
 | `--uid UID`, `--gid GID` | Nonzero developer IDs, both default to `1000` |
 
 ```bash
@@ -119,10 +120,53 @@ Pass these selectors after every command for the same environment.
 ./scripts/docker-env.sh docker ssh --platform linux/amd64
 ```
 
-For Ubuntu 26.04 ARM64, the tag is `docker-ubuntu:26.04-arm64` and the
-container and hostname are `docker-ubuntu-26.04-arm64`. Nondefault IDs add
-`-uUID-gGID` to both. The CLI checks ownership labels and Docker IDs before
-operating. Use one management command at a time for a given environment.
+### Development account
+
+The default account and primary group are both `developer`, with UID and
+GID `1000`. The default home and working directory are `/home/developer`.
+Set `--user` to choose the account and group together. Its home and working
+directory become `/home/USERNAME`. The account uses a Zsh login shell and
+passwordless sudo inside the container. The build determines the account.
+Pass the same `--user`, `--uid`, and `--gid` options on subsequent commands.
+
+```bash
+./scripts/docker-env.sh docker build --user wonmin82
+./scripts/docker-env.sh docker create --user wonmin82 --ssh-port 11023
+./scripts/docker-env.sh docker start --user wonmin82
+./scripts/docker-env.sh docker ssh --user wonmin82 --forward-agent
+./scripts/docker-env.sh docker shell --user wonmin82
+```
+
+The CLI uses the defaults unless you pass different values. To request the
+host login name explicitly, run `./scripts/docker-env.sh docker build --user "$(id -un)"`.
+The name must match `^[a-z_][a-z0-9_-]{0,31}$` and avoid reserved Ubuntu system
+account and group names. The image build checks the actual account, group,
+UID, GID, and home directory for conflicts. It can safely reuse the recognized
+Ubuntu base account at UID 1000, including when you request `--user ubuntu`.
+An existing group name must match the requested GID and qualify for reuse.
+If GID 1000 belongs to a retained Ubuntu account, use an available GID for a
+different UID, such as `--user wonmin82 --uid 501 --gid 1001` when those IDs
+are available.
+
+For Ubuntu 26.04 ARM64, use `docker-ubuntu:SUFFIX` for the image and
+`docker-ubuntu-SUFFIX` for both the container and its hostname.
+
+| Username | UID:GID | Suffix |
+| --- | --- | --- |
+| `developer` | `1000:1000` | `26.04-arm64` |
+| `developer` | `501:1000` | `26.04-arm64-u501-g1000` |
+| `wonmin82` | `1000:1000` | `26.04-arm64-user-wonmin82-u1000-g1000` |
+| `wonmin82` | `501:1000` | `26.04-arm64-user-wonmin82-u501-g1000` |
+
+The complete hostname must fit the Linux 64-byte limit. Shorten the username
+or use shorter IDs if a combination exceeds it. SSH ports keep their existing
+Ubuntu and architecture defaults. For environments of the same Ubuntu release
+and architecture that run concurrently, set a distinct `--ssh-port` at creation.
+The CLI reads the actual mapping when connecting. [Linux hostname limit](https://man7.org/linux/man-pages/man2/sethostname.2.html)
+
+The CLI checks ownership labels and Docker IDs before operating, including
+the exact `io.github.wonmin82.dockerfiles.user` label on the image and container.
+Use one management command at a time for a given environment.
 `remove` and `remove-image` succeed when their respective targets are absent.
 The CLI surfaces Engine connection and permission errors.
 
@@ -207,10 +251,11 @@ or incomplete deletion as errors.
 ## SSH and Git
 
 The container publishes only SSH, using `127.0.0.1` by default. Docker
-initializes it with `--init` and `unless-stopped`. The server allows a
-public-key login only as `developer`. That account has passwordless sudo in
-the container. Both SSH and `shell` start at `/home/developer`. SCP and SFTP
-use the same SSH port and host-key checks.
+initializes it with `--init` and `unless-stopped`. The server allows public-key
+login only for the account configured at build time. Creation copies the
+login key to `/etc/ssh/authorized_keys/USERNAME`. SSH and `shell` verify the
+account and start at its home directory. SCP and SFTP use the same SSH port
+and host-key checks.
 
 To verify an SSH host-key prompt, use the same Docker Engine and trusted
 container. For an ED25519 prompt on the default ARM64 environment:
@@ -258,7 +303,7 @@ the container with an existing host directory.
 ```
 
 This mounts that directory read/write at `/workspace` and leaves the login
-directory at `/home/developer`. Docker needs access to the path. The CLI
+directory at `/home/USERNAME`. Docker needs access to the path. The CLI
 resolves symlinks and rejects the root, the entire host home, and paths that
 cannot safely be sent to `--mount`. It never creates or changes ownership of
 the source directory.
@@ -276,7 +321,7 @@ seen by Docker depends on the host and VM sharing configuration.
 Back up the container before removing it. Git push protects commits and refs
 you actually push. Use `docker cp` for untracked and uncommitted source,
 local-only Git state, history, Atuin data, and settings. For example, with the
-dedicated Colima context on macOS:
+default account and dedicated Colima context on macOS:
 
 ```bash
 docker --context colima-dockerfiles cp docker-ubuntu-26.04-arm64:/home/developer ./developer-backup
@@ -286,7 +331,16 @@ Record or export container-installed packages and runtimes separately as needed.
 `remove` reports the actual workspace mount before deleting the stopped
 container. Container-local data, including installed packages and runtimes, is
 deleted. Files in the mounted host workspace survive. Changing bind mounts,
-SSH keys, ports, or image revisions requires recreation.
+SSH keys, ports, accounts, or image revisions requires recreation. To move
+to a different username, back up the old home, build and create the new
+environment with its selectors, and restore the files needed under the new
+account. Use the account's sudo access inside the container to set ownership
+on restored files when needed.
+
+For resources from older builds that lack the user label, verify the old
+image tag and container ID with Docker on the same Engine. Back up the data
+before using Docker directly to stop and remove the old container and clear
+the old tag. Rebuild and create the environment with the updated CLI.
 
 ## Packages, dotfiles, and updates
 
@@ -320,12 +374,12 @@ are user actions.
 
 Every `build` resolves the current [dotfiles main](https://github.com/wonmin82/dotfiles),
 installs the verified commit, and records its SHA on the image. The Ubuntu
-system installer runs as root. Ubuntu user, Vim, and Zsh installers run as
-developer. The checkout stays at `/opt/dotfiles`. Follow the upstream Zsh setup
-with `install-plugins && exec zsh` when you want to initialize Antidote
-plugins. The dotfiles SHA does not pin those plugin revisions.
-The standard build reuses unchanged system layers. Force a fresh base and
-package update when needed:
+system installer runs as root. The Ubuntu user, Vim, and Zsh installers run
+with the selected account's UID, GID, and home. The checkout stays at
+`/opt/dotfiles`. Run `install-plugins && exec zsh` to initialize Antidote plugins.
+The dotfiles SHA does not pin those plugin revisions. The standard build
+reuses unchanged system and tool installation layers when the account changes.
+Force a fresh base and package update when needed:
 
 ```bash
 ./scripts/docker-env.sh docker build

@@ -7,6 +7,7 @@
 - Bootstrap aptitude with apt-get. Use aptitude with recommends, a separate download-only phase, a separate install phase, and layer-local cleanup. Preserve unminimize, documentation, Boost, GNU Fortran, and the full official stable LLVM package set. Use Ubuntu's Git. Do not add PPAs or project-defined retries.
 - Resolve the latest dotfiles main revision per build, install that exact revision, and keep expensive system layers cacheable across dotfiles updates. Leave optional runtime and plugin management to their respective tools.
 - Use public-key SSH with per-container host keys and explicit agent forwarding. Never copy credentials or mount agent sockets. Keep workspaces opt-in and operate only on verified managed Docker resources in the selected Engine.
+- Treat the build-time username, UID, and GID as environment selectors. Default to `developer:developer` with IDs `1000:1000`. Validate names and collisions, derive the home and runtime account from the selected name, and verify the user label for all managed resources. Require a rebuild and recreation for resources from before the user label.
 
 ## Validation and host preservation
 
