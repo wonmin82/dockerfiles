@@ -9,10 +9,13 @@ own image tag and container. Container data survives restarts.
 
 Use macOS or Linux with Bash 3.2 or later, Git, OpenSSH client tools, and a current
 local Docker Engine with BuildKit. On macOS, the default Engine is the dedicated
-Colima profile. Colima management requires Colima 0.9.0 or newer, its compatible
-Lima CLI, Docker CLI, and jq for structured state and disk checks. On Linux, start
-your Docker Engine with your usual tools. Docker Desktop and other local Engines
-can be selected with an explicit context.
+Colima profile. Colima management requires Docker CLI, jq, and Colima 0.9.0
+or later with a compatible Lima CLI. The checks follow Colima 0.9.x and
+0.10.x and use structured Colima profile and status output, Lima disk JSON,
+and Lima disk resize support when expanding a disk. A different release needs
+to provide the same interfaces and storage semantics. On Linux, start your
+Docker Engine with your usual tools. Docker Desktop and other local Engines can
+be selected with an explicit context.
 
 | Ubuntu | `linux/arm64` SSH port | `linux/amd64` SSH port |
 | --- | ---: | ---: |
@@ -68,8 +71,8 @@ container with an explicit `--ssh-port`.
 
 Use the `colima` target for the VM and the `docker` target for the development
 image and container. When migrating from the previous CLI, add `docker` before
-the command and place `--context` after it. Top-level, target, and command
-`--help` work without Docker or Colima.
+the command and place `--context` after it. Pass each option at most once.
+Top-level, target, and command `--help` work without Docker or Colima.
 
 ### Docker commands
 
@@ -177,7 +180,7 @@ The CLI surfaces Engine connection and permission errors.
 | `start` | Create the reserved VM or start the existing one | `--disk SIZE`, `--cpus COUNT`, `--memory SIZE` |
 | `stop` | Stop the VM and its Docker Engine | |
 | `restart` | Restart the existing VM with its saved resources | |
-| `status` | Show the profile, VM state, runtime, architecture, resources, context, and runtime disk | |
+| `status` | Show the profile, VM state, runtime, architecture, resources, context, runtime disk, and Engine connectivity when running | |
 | `remove` | Remove the stopped VM through Colima's interactive delete | `--data` |
 | `help` | Show Colima help | |
 
@@ -197,8 +200,13 @@ elsewhere because the VM and the Docker socket could belong to different setups.
 ```
 
 Starting a stopped existing VM uses its saved settings for omitted options.
-Starting a running VM is a no-op when no resource options were supplied.
-Stop it before changing resources. For an existing separate data disk, capacity
+Starting a running VM without resource options leaves the VM running in place.
+Every successful start or restart verifies that the reserved profile is running
+with Docker, the dedicated context points to its socket, and the Docker Engine
+responds. If the VM is running and the Engine is unavailable, inspect
+`./scripts/docker-env.sh colima status` and decide whether to explicitly restart
+the VM. The CLI makes one connection check and leaves the VM running on failure.
+Stop the VM before changing resources. For an existing separate data disk, capacity
 can only grow. The CLI checks Lima's actual capacity and confirms that the new
 capacity was applied. Existing VMs with the older combined system and Docker
 disk layout do not support disk resizing through this CLI. A VM recreated from
@@ -226,11 +234,13 @@ If that context is active, select another context yourself before stopping,
 restarting, or removing the VM. Other profiles and Docker Engines have
 independent lifecycles.
 
-Before removing the VM, stop it. With Colima 0.9 or later, normal `colima remove`
-preserves the separate Docker runtime disk on a compatible profile and removes
-the VM and its local files. An older combined-disk profile can lose Docker data
-on ordinary VM removal. Use `colima status` to see whether the separate disk is present.
-See [Colima's data persistence documentation](https://colima.run/docs/configuration/#data-persistence).
+Before removing the VM, stop it. Ordinary `colima remove` lets Colima remove
+the VM and its profile directory. The CLI checks that both are gone and reports
+any separate Docker runtime disk that remains. That disk can carry images,
+containers, volumes, and other Docker data into a new VM for the same profile.
+An older combined-disk profile can lose Docker data on ordinary VM removal.
+Use `colima status` to see whether a separate disk is present.
+[Colima data persistence](https://colima.run/docs/configuration/#data-persistence)
 
 For complete removal:
 
@@ -241,12 +251,68 @@ For complete removal:
 
 Colima prompts before deletion. Images, containers, volumes, build cache,
 container-local source, settings, and other development data in that VM can be
-lost. Keep host workspaces outside Colima's reserved profile and Lima storage
-directories so deleting a VM leaves them intact. The same command can delete
-a verified Docker disk retained by an earlier VM removal. When no VM exists,
-the CLI refuses to create a VM or delete a retained disk if the profile
-configuration directory contains files. It reports unverifiable disk ownership
-or incomplete deletion as errors.
+lost. The same command can delete a verified Docker disk retained by an earlier
+VM removal. It checks that the VM, profile directory, and runtime disk are gone
+before returning success. A declined or incomplete deletion returns an error
+when any requested target remains. Check existing workspace locations before
+removal and back up anything under Colima's configuration or VM storage.
+
+#### Recovering an interrupted Colima start
+
+First run `./scripts/docker-env.sh colima status`. It reports whether the VM
+exists, whether a detached profile directory remains, and whether Lima can read
+the runtime disk. The running VM state and Engine connectivity appear separately.
+For more detail, use the native read-only listings below. Substitute the effective
+Colima home for `/path/to/colima-home`. Colima uses an existing `COLIMA_HOME`
+first, then an existing `~/.colima`, then `$XDG_CONFIG_HOME/colima` if set,
+and otherwise `~/.colima`.
+
+```bash
+env -u COLIMA_PROFILE colima list --json
+LIMA_HOME="/path/to/colima-home/_lima" limactl disk list --json colima-dockerfiles
+```
+
+- **No VM, disk, or saved configuration.** Run `./scripts/docker-env.sh colima start`
+  again. A verified retained Docker disk with no saved configuration can also
+  be reused by this command at its current capacity.
+- **Only saved configuration remains.** Review and back up
+  `dockerfiles/colima.yaml` under the Colima home. Confirm the Docker runtime and
+  intended resources before resuming with the native command below. These Colima
+  releases have no read-only command to validate a saved profile without a VM
+  and may fall back to defaults if they cannot load the file. To discard a
+  configuration containing only the owned, regular Docker profile YAML, use
+  `./scripts/docker-env.sh colima remove` and review Colima's prompts. If native
+  deletion cannot clear the file, and you have verified there is no VM or disk,
+  move the saved configuration to a backup location before starting fresh.
+- **Saved configuration and a verified retained disk.** Back up the configuration
+  and use ordinary `colima remove` to discard the verified profile YAML while
+  preserving the disk. Then run `colima start` through the management CLI to
+  reuse that disk. Specify any previous CPU or memory overrides again if needed.
+- **Incomplete disk, unknown VM state, or unfamiliar files.** Leave the data
+  in place until you can identify it and back it up. Colima can format an
+  unmarked disk during start and skip that disk during `delete --data`.
+  If the Lima listing identifies a detached, dedicated disk and you explicitly
+  intend to discard it, Lima's native `limactl disk delete colima-dockerfiles`
+  can remove it using the same `LIMA_HOME`. If Lima cannot read the disk or
+  ownership is uncertain, use upstream recovery guidance before taking any
+  destructive action. Recheck with `./scripts/docker-env.sh colima status`
+  before using the management CLI again.
+
+To resume a reviewed configuration-only profile after confirming there is no
+runtime disk, use the same Colima home and preserve the existing context and
+SSH configuration. After native start, use the management CLI to verify the
+Engine connection.
+
+```bash
+env -u COLIMA_PROFILE -u COLIMA_SAVE_CONFIG -u DOCKER_CONTEXT -u DOCKER_HOST \
+  colima --profile dockerfiles start --activate=false --ssh-config=false \
+  --kubernetes=false --template=false
+./scripts/docker-env.sh colima start
+```
+
+[Colima start implementation](https://github.com/abiosoft/colima/blob/v0.10.3/cmd/start.go)
+[Colima delete implementation](https://github.com/abiosoft/colima/blob/v0.10.3/app/app.go)
+[Lima disk listing reference](https://lima-vm.io/docs/reference/limactl_disk_list/)
 
 ## SSH and Git
 
@@ -305,8 +371,11 @@ the container with an existing host directory.
 This mounts that directory read/write at `/workspace` and leaves the login
 directory at `/home/USERNAME`. Docker needs access to the path. The CLI
 resolves symlinks and rejects the root, the entire host home, and paths that
-cannot safely be sent to `--mount`. It never creates or changes ownership of
-the source directory.
+cannot safely be sent to `--mount`. For the dedicated Colima context on macOS,
+it also rejects the effective Colima configuration home and any directory
+inside it, including paths reached through symlinks. Choose a project directory
+outside that storage. The CLI never creates or changes ownership of the source
+directory.
 
 On Colima, check that the directory is available in the VM and writable from
 the container. Compare host ownership with `id` inside the container. For

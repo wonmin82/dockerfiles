@@ -132,6 +132,11 @@ need_value() {
   (($# >= 2)) && [[ -n $2 && $2 != -* ]] || die "$1 requires a value."
 }
 
+remember_option() {
+  [[ $seen_options != *" $1 "* ]] || die "Duplicate option: $1"
+  seen_options+="$1 "
+}
+
 valid_id() {
   [[ $1 =~ ^[1-9][0-9]{0,9}$ ]] && (($1 <= 4294967294))
 }
@@ -237,7 +242,7 @@ physical_directory() {
 }
 
 workspace_path() {
-  local path home
+  local path home storage ancestor
   [[ -d $workspace ]] || die "Workspace is not an existing directory: $workspace"
   path=$(physical_directory "$workspace") || die "Cannot resolve workspace: $workspace"
   home=$(physical_directory "${HOME:?HOME is required to validate a workspace}") ||
@@ -245,6 +250,18 @@ workspace_path() {
   path=${path%$'\n.'}
   home=${home%$'\n.'}
   [[ $path != / && $path != "$home" ]] || die 'The host root and entire HOME cannot be mounted.'
+  if [[ $host_os == Darwin && $context == "$colima_context" ]]; then
+    storage=$(physical_directory "$colima_home") || die 'Cannot resolve the Colima configuration home to validate the workspace.'
+    storage=${storage%$'\n.'}
+    [[ $storage != / ]] || die 'The resolved Colima configuration home is the filesystem root.'
+    # Compare directory identity so a spelling difference on macOS cannot bypass the check.
+    ancestor=$path
+    while [[ -n $ancestor ]]; do
+      [[ ! $ancestor -ef $storage ]] ||
+        die 'The workspace is inside Colima-managed storage. Choose a directory outside the Colima configuration and VM data directories.'
+      ancestor=${ancestor%/*}
+    done
+  fi
   # --mount uses CSV parsing, including on Docker Desktop and Colima.
   [[ $path != *[[:cntrl:]]* && $path != *','* && $path != *'"'* ]] ||
     die 'Workspace paths cannot contain control characters, commas, or quotes.'
@@ -415,8 +432,9 @@ colima_paths() {
   if [[ -e $colima_home && ! -d $colima_home ]]; then
     die 'The Colima configuration home is not a directory.'
   fi
-  colima_socket=$colima_home/$colima_profile/docker.sock
-  [[ ! -L $colima_home/$colima_profile && ! -L $colima_socket ]] ||
+  colima_profile_dir=$colima_home/$colima_profile
+  colima_socket=$colima_profile_dir/docker.sock
+  [[ ! -L $colima_profile_dir && ! -L $colima_socket ]] ||
     die "Refusing a symbolic link at the dedicated Colima profile or socket: $colima_socket"
 }
 
@@ -424,15 +442,20 @@ colima_context_endpoint() {
   docker context inspect "$colima_context" --format '{{.Endpoints.docker.Host}}'
 }
 
+colima_context_matches() {
+  local endpoint
+  endpoint=$(colima_context_endpoint) || return 1
+  if [[ $endpoint != "unix://$colima_socket" ]]; then
+    printf "docker-env: Docker context '%s' does not point to the dedicated socket %s.\n" "$colima_context" "$colima_socket" >&2
+    return 1
+  fi
+}
+
 verify_colima_context() {
-  local contexts endpoint
+  local contexts
   contexts=$(docker context ls --format '{{.Name}}') || die 'Cannot read Docker contexts.'
   if [[ $'\n'$contexts$'\n' == *$'\n'"$colima_context"$'\n'* ]]; then
-    endpoint=$(colima_context_endpoint) || die "Cannot inspect Docker context '$colima_context'."
-    [[ $endpoint == "unix://$colima_socket" ]] ||
-      die "Docker context '$colima_context' points outside the dedicated Colima profile."
-  elif [[ ${1:-} == required ]]; then
-    die "Colima started without creating Docker context '$colima_context'."
+    colima_context_matches || die "Cannot verify Docker context '$colima_context'."
   fi
 }
 
@@ -453,82 +476,122 @@ colima_record() {
   '
 }
 
+colima_recovery() {
+  printf 'docker-env: %s\nColima profile: %s\nVM state: %s\nRuntime disk bytes: %s\n' \
+    "$1" "$colima_profile" "$vm_state" "${disk_bytes:-absent}" >&2
+  printf 'Inspect with: env -u COLIMA_PROFILE colima list --json\n              LIMA_HOME=%q limactl disk list --json %q\n' \
+    "$LIMA_HOME" "$colima_context" >&2
+  printf 'Back up any existing data before cleanup. See the recovery steps in README.md, then run docker-env.sh colima status.\n' >&2
+  exit 1
+}
+
 read_colima_vm() {
   local records
-  vm_state=Absent
+  vm_state=Unknown
   vm_record=
-  # Targeted Lima listings can exit nonzero for an absent name. An existing
-  # instance directory requires a readable Colima record before we can act.
-  [[ -e $LIMA_HOME/$colima_context ]] || return 0
-  records=$("${colima[@]}" list --json) || die "Cannot list Colima profile '$colima_profile'."
-  vm_record=$(colima_record "$colima_profile" <<<"$records") || die 'Cannot parse Colima profile state.'
-  [[ -n $vm_record ]] || die "Lima has an instance directory for '$colima_profile' without a readable Colima record."
-  vm_state=$(jq -er '.status | strings | select(length > 0)' <<<"$vm_record") ||
-    die "Cannot determine the state of Colima profile '$colima_profile'."
+  # Targeted Lima listings used by Colima can fail for an absent profile.
+  # Use the unfiltered JSON list and only consult the path if the record is missing.
+  if [[ -d $LIMA_HOME ]]; then
+    records=$(colima list --json) || colima_recovery 'Cannot list Colima profiles.'
+    vm_record=$(colima_record "$colima_profile" <<<"$records") || colima_recovery 'Cannot parse Colima profile state.'
+  fi
+  if [[ -n $vm_record ]]; then
+    vm_state=$(jq -er '.status | strings | select(length > 0)' <<<"$vm_record") ||
+      colima_recovery 'Cannot determine the VM state.'
+  else
+    [[ ! -e $colima_vm_dir && ! -L $colima_vm_dir ]] ||
+      colima_recovery 'Lima has an instance path without a readable Colima record. VM initialization may be incomplete.'
+    vm_state=Absent
+  fi
 }
 
 read_colima_disk() {
   local records disk_record attachment
-  disk_bytes=
-  [[ (-d $LIMA_HOME/_disks && -r $LIMA_HOME/_disks && -x $LIMA_HOME/_disks) || ! -e $LIMA_HOME/_disks ]] ||
-    die 'Cannot inspect the Colima runtime disk directory.'
-  [[ -e $LIMA_HOME/_disks/$colima_context ]] || return 0
-  records=$(limactl disk list --json "$colima_context") ||
-    die "Cannot list the Colima runtime disk for '$colima_profile'."
-  disk_record=$(colima_record "$colima_context" <<<"$records") || die 'Cannot parse Lima disk state.'
+  disk_bytes=unknown
+  disk_record=
+  if [[ -e $LIMA_HOME/_disks && (! -d $LIMA_HOME/_disks || ! -r $LIMA_HOME/_disks || ! -x $LIMA_HOME/_disks) ]]; then
+    colima_recovery 'Cannot inspect the Lima disk directory.'
+  fi
+  if [[ -d $LIMA_HOME ]]; then
+    records=$(limactl disk list --json) || colima_recovery 'Cannot list Lima runtime disks.'
+    disk_record=$(colima_record "$colima_context" <<<"$records") || colima_recovery 'Cannot parse Lima disk state.'
+  fi
   if [[ -z $disk_record ]]; then
     # Lima can log an unreadable disk and omit it from a successful list operation.
-    [[ ! -e $LIMA_HOME/_disks/$colima_context && ! -L $LIMA_HOME/_disks/$colima_context ]] ||
-      die "A disk directory exists for '$colima_profile', but Lima did not report its state."
+    [[ ! -e $colima_disk_dir && ! -L $colima_disk_dir ]] ||
+      colima_recovery 'A runtime disk path exists without a readable Lima record. Disk initialization may be incomplete.'
+    disk_bytes=
     return 0
   fi
-  attachment=$(jq -er '.instance | strings' <<<"$disk_record") || die 'Cannot determine which VM uses the runtime disk.'
+  attachment=$(jq -er '.instance | strings' <<<"$disk_record") || colima_recovery 'Cannot determine which VM uses the runtime disk.'
   [[ -z $attachment || ($attachment == "$colima_context" && $vm_state != Absent) ]] ||
-    die "The runtime disk is attached to an unexpected Lima instance: $attachment"
-  disk_bytes=$(jq -er '.size | numbers | select(. > 0 and . <= 9007199254740991 and . == floor)' <<<"$disk_record") ||
-    die 'Cannot determine the actual runtime disk capacity.'
+    colima_recovery "The runtime disk is attached to an unexpected Lima instance: $attachment"
+  disk_bytes=$(jq -er '.size | numbers | select(. > 0 and . <= 9007199254740991 and . == floor)' <<<"$disk_record") || {
+    disk_bytes=unknown
+    colima_recovery 'Cannot determine the actual runtime disk capacity.'
+  }
 }
 
 verify_colima_disk_runtime() {
-  # A detached disk has no Colima list record. Check Colima's own runtime marker.
+  # Colima 0.9.x and 0.10.x can format an unmarked disk on start, and only
+  # delete --data removes a marked disk. Lima reports existence, not this ownership.
   local state_file=$colima_home/_store/$colima_context.json
   if [[ -n $disk_bytes ]]; then
     if [[ ! -f $state_file || -L $state_file ]] ||
       ! jq -es 'length == 1 and .[0].disk_formatted == true and .[0].disk_runtime == "docker"' "$state_file" >/dev/null; then
-      die "Cannot verify that the runtime disk for '$colima_profile' belongs to Docker."
+      colima_recovery 'The runtime disk is present without a verified Docker format marker. Starting could format it, and native delete --data may skip it.'
     fi
-  elif [[ $vm_state == Absent && (-e $state_file || -L $state_file) ]]; then
+  elif [[ -e $state_file || -L $state_file ]]; then
     if [[ ! -f $state_file || -L $state_file ]] ||
-      ! jq -es 'length == 1 and (.[0] | type == "object" and .disk_formatted != true)' "$state_file" >/dev/null; then
-      die "Colima's metadata for '$colima_profile' cannot be reconciled with the missing runtime disk."
+      ! jq -es 'length == 1 and (.[0] | type == "object" and
+        (.disk_formatted == null or .disk_formatted == false) and
+        (.disk_runtime == null or .disk_runtime == "" or .disk_runtime == "docker"))' "$state_file" >/dev/null; then
+      colima_recovery 'Colima metadata cannot be reconciled with the missing runtime disk.'
     fi
   fi
 }
 
 verify_colima_vm() {
-  local info
   if [[ $vm_state != Absent ]]; then
     jq -e '.runtime == "docker"' <<<"$vm_record" >/dev/null ||
-      die "Profile '$colima_profile' must use Docker with Kubernetes disabled."
-  fi
-  if [[ $vm_state == Running ]]; then
-    info=$("${colima[@]}" status --json) || die "Cannot query the running Colima profile '$colima_profile'."
-    jq -e --arg socket "unix://$colima_socket" \
-      '.runtime == "docker" and .docker_socket == $socket and .kubernetes == false' <<<"$info" >/dev/null ||
-      die "The running profile '$colima_profile' does not match the dedicated Docker environment."
+      colima_recovery "Profile '$colima_profile' does not report a Docker runtime with Kubernetes disabled."
   fi
 }
 
-require_clear_colima_profile() (
-  local directory=$colima_home/$colima_profile
-  [[ ! -e $directory ]] && return 0
-  [[ -d $directory && -r $directory && -x $directory ]] ||
-    die "Cannot inspect the configuration directory for '$colima_profile'."
+colima_engine_available() {
+  local info
+  info=$("${colima[@]}" status --json) || return 1
+  if ! jq -e --arg socket "unix://$colima_socket" \
+    '.runtime == "docker" and .docker_socket == $socket and .kubernetes == false' <<<"$info" >/dev/null; then
+    printf "docker-env: Colima did not report the expected Docker runtime and dedicated socket.\n" >&2
+    return 1
+  fi
+  colima_context_matches || return 1
+  docker --context "$colima_context" info --format '{{.Architecture}}' >/dev/null
+}
+
+require_colima_engine() {
+  [[ $vm_state == Running ]] || colima_recovery 'Colima did not report a running VM after start.'
+  colima_engine_available ||
+    die "Colima is running, but its Docker Engine is unavailable through '$colima_context'. Use colima status to inspect it or colima restart to explicitly restart the VM."
+}
+
+check_detached_profile() (
+  [[ ! -e $colima_profile_dir ]] && return 0
+  [[ -d $colima_profile_dir && -r $colima_profile_dir && -x $colima_profile_dir ]] ||
+    colima_recovery 'Cannot inspect the detached profile configuration directory.'
   unset GLOBIGNORE
   shopt -s dotglob nullglob
-  local -a contents=("$directory" "$directory"/*)
-  (("${#contents[@]}" == 1)) ||
-    die "Profile directory '$directory' is not empty and has no VM. Inspect it before continuing."
+  local -a contents=("$colima_profile_dir" "$colima_profile_dir"/*)
+  (("${#contents[@]}" != 1)) || return 0
+  # Without a VM, the only file we let confirmed native delete remove is
+  # an owned Colima YAML with the Docker runtime line these releases emit.
+  if [[ $1 == remove && ${#contents[@]} == 2 && ${contents[1]} == "$colima_config" &&
+    -O $colima_profile_dir && -f $colima_config && -O $colima_config && ! -L $colima_config ]] &&
+    LC_ALL=C awk '/^runtime:/ { count++; docker = ($0 == "runtime: docker") } END { exit !(count == 1 && docker) }' "$colima_config"; then
+    return 0
+  fi
+  colima_recovery "Profile files remain at $colima_profile_dir without a VM. Review the saved configuration before a native resume or deletion."
 )
 
 start_colima() {
@@ -537,13 +600,12 @@ start_colima() {
   if [[ $vm_state == Running ]]; then
     [[ -z $disk && -z $cpus && -z $memory ]] ||
       die "Stop '$colima_profile' before requesting resource changes."
-    printf "Colima profile '%s' is already running.\n" "$colima_profile"
+    require_colima_engine
+    printf "Colima profile '%s' is already running and its Docker Engine is reachable.\n" "$colima_profile"
     return
   fi
-  read_colima_disk
-  verify_colima_disk_runtime
   if [[ $vm_state == Absent ]]; then
-    require_clear_colima_profile
+    check_detached_profile start
     # A reusable runtime disk is not resized by Colima's first-start path.
     if [[ -n $disk_bytes ]]; then
       ((disk_bytes % gib == 0)) || die 'The retained disk capacity is not a whole number of GiB.'
@@ -555,9 +617,8 @@ start_colima() {
     fi
     command+=(--runtime docker --template=false)
   else
-    [[ $vm_state == Stopped ]] || die "Cannot start '$colima_profile' from state '$vm_state'."
-    [[ -s $colima_home/$colima_profile/colima.yaml ]] ||
-      die "Cannot find the saved configuration for '$colima_profile'."
+    [[ $vm_state == Stopped ]] || colima_recovery 'Cannot start from the reported VM state.'
+    [[ -s $colima_config ]] || colima_recovery 'Cannot find the saved VM configuration.'
     if [[ -n $disk ]]; then
       [[ -n $disk_bytes ]] || die 'Disk expansion requires a separate Colima runtime disk.'
       ((disk * gib >= disk_bytes)) || die 'The requested disk size would shrink the Docker data disk.'
@@ -576,16 +637,19 @@ start_colima() {
   if [[ -n $cpus ]]; then command+=(--cpus "$cpus"); fi
   if [[ -n $memory ]]; then command+=(--memory "$memory"); fi
 
-  "${command[@]}"
+  if ! "${command[@]}"; then
+    read_colima_vm
+    read_colima_disk
+    colima_recovery 'Colima start failed. The VM, disk, or configuration may remain from this attempt.'
+  fi
   read_colima_vm
-  [[ $vm_state == Running ]] || die "Colima did not report '$colima_profile' running after start."
-  verify_colima_vm
-  verify_colima_context required
+  require_colima_engine
 
   if [[ -n $requested_disk ]]; then
     read_colima_disk
     [[ $disk_bytes == "$((requested_disk * gib))" ]] ||
       die "Colima started without applying the requested ${requested_disk} GiB Docker data disk."
+    verify_colima_disk_runtime
   fi
   if ! jq -e --arg cpu "$cpus" --arg memory "$memory" --argjson gib "$gib" '
     ($cpu == "" or .cpus == ($cpu | tonumber)) and
@@ -605,8 +669,6 @@ stop_colima() {
 }
 
 show_colima() {
-  local info
-  read_colima_disk
   printf 'Profile: %s\nVM state: %s\nDocker context: %s\n' "$colima_profile" "$vm_state" "$colima_context"
   if [[ -n $vm_record ]]; then
     jq -r --argjson gib "$gib" '
@@ -614,31 +676,38 @@ show_colima() {
       "Runtime: \(.runtime // "unknown")\nArchitecture: \(.arch // "unknown")\nCPU: \(.cpus // "unknown")\nMemory: \(.memory | capacity)\nConfigured disk: \(.disk | capacity)"
     ' <<<"$vm_record"
   fi
-  if [[ $vm_state == Running ]]; then
-    info=$("${colima[@]}" status --json) || die "Cannot query the running Colima profile '$colima_profile'."
-    jq -er '"VM type: \(.driver // "unknown")"' <<<"$info" || die 'Cannot parse running Colima status.'
+  if [[ $vm_state == Absent && -e $colima_profile_dir ]]; then
+    printf 'Profile directory remains: %s\n' "$colima_profile_dir"
+  elif [[ $vm_state == Running ]]; then
+    if command -v docker >/dev/null && colima_engine_available; then
+      printf 'Docker Engine: reachable\n'
+    else
+      printf 'Docker Engine: unavailable\n'
+    fi
   fi
+  read_colima_disk
   if [[ -n $disk_bytes ]]; then
     jq -n --argjson bytes "$disk_bytes" --argjson gib "$gib" -r \
       '"Separate runtime disk: \($bytes / $gib) GiB (\($bytes) bytes)"'
   else
     printf 'Separate runtime disk: absent\n'
   fi
+  if [[ $vm_state == Absent ]]; then verify_colima_disk_runtime; fi
 }
 
 remove_colima() {
   local previous_disk_bytes
   local -a command=("${colima[@]}" delete)
   [[ $vm_state != Running ]] || die "Stop '$colima_profile' before removing it."
-  [[ $vm_state == Stopped || $vm_state == Absent ]] || die "Cannot remove '$colima_profile' from state '$vm_state'."
+  [[ $vm_state == Stopped || $vm_state == Absent ]] || colima_recovery 'Cannot remove from the reported VM state.'
   read_colima_disk
-  if [[ $vm_state == Absent && ($delete_data == false || -z $disk_bytes) ]]; then
-    printf "No VM to remove for Colima profile '%s'.\n" "$colima_profile"
-    if [[ -n $disk_bytes ]]; then printf 'A retained runtime disk is still present.\n'; fi
+  verify_colima_disk_runtime
+  if [[ $vm_state == Absent && ! -e $colima_profile_dir && ($delete_data == false || -z $disk_bytes) ]]; then
+    printf "No VM or profile configuration to remove for '%s'.\n" "$colima_profile"
+    if [[ -n $disk_bytes ]]; then printf 'The retained Docker data disk remains.\n'; fi
     return
   fi
-  verify_colima_disk_runtime
-  if [[ $vm_state == Absent ]]; then require_clear_colima_profile; fi
+  if [[ $vm_state == Absent ]]; then check_detached_profile remove; fi
   protect_active_colima_context
   previous_disk_bytes=$disk_bytes
   if [[ $delete_data == true ]]; then
@@ -646,29 +715,36 @@ remove_colima() {
     command+=(--data)
   elif [[ -n $disk_bytes ]]; then
     printf 'Colima normally retains the separate Docker data disk. The VM and its local files will be removed.\n' >&2
-  else
+  elif [[ $vm_state == Stopped ]]; then
     printf 'No separate runtime disk was found. Removing this VM can also delete all of its Docker data.\n' >&2
   fi
-  "${command[@]}"
+  if ! "${command[@]}"; then
+    read_colima_vm
+    read_colima_disk
+    colima_recovery 'Colima delete did not complete. Use the recovery instructions for the remaining state.'
+  fi
   read_colima_vm
   read_colima_disk
-  [[ $vm_state == Absent ]] || die "Colima did not remove '$colima_profile'. The confirmation may have been declined."
+  [[ $vm_state == Absent && ! -e $colima_profile_dir && ! -L $colima_profile_dir ]] ||
+    colima_recovery 'The VM or profile directory remains. Deletion may have been declined or incomplete.'
   if [[ $delete_data == true ]]; then
-    [[ -z $disk_bytes ]] || die 'The runtime disk still exists. Colima did not complete data removal.'
-  elif [[ -n $previous_disk_bytes && -z $disk_bytes ]]; then
-    die 'Colima removed the VM, but the previous runtime disk is no longer visible.'
+    [[ -z $disk_bytes ]] || colima_recovery 'The runtime disk remains. Colima did not complete data removal.'
+    verify_colima_disk_runtime
+  elif [[ $previous_disk_bytes != "$disk_bytes" ]]; then
+    colima_recovery 'The runtime disk state changed during ordinary removal.'
   elif [[ -n $disk_bytes ]]; then
     printf 'The separate runtime disk remains.\n'
   fi
 }
 
 colima_main() (
-  local operation=$1 option version
+  local operation=$1 option version seen_options=' '
   local environment_context=${DOCKER_CONTEXT:-}
   shift
   local disk='' cpus='' memory='' delete_data=false
   while (($#)); do
     option=$1
+    remember_option "$option"
     case $option in
       --disk | --cpus | --memory)
         [[ $operation == start ]] || die "$option is valid only for colima start."
@@ -678,24 +754,14 @@ colima_main() (
           die "$option must be a positive integer no greater than 8388607."
         fi
         case $option in
-          --disk)
-            [[ -z $disk ]] || die "Duplicate option: $option"
-            disk=$2
-            ;;
-          --cpus)
-            [[ -z $cpus ]] || die "Duplicate option: $option"
-            cpus=$2
-            ;;
-          --memory)
-            [[ -z $memory ]] || die "Duplicate option: $option"
-            memory=$2
-            ;;
+          --disk) disk=$2 ;;
+          --cpus) cpus=$2 ;;
+          --memory) memory=$2 ;;
         esac
         shift 2
         ;;
       --data)
         [[ $operation == remove ]] || die "$option is valid only for colima remove."
-        [[ $delete_data == false ]] || die "Duplicate option: $option"
         delete_data=true
         shift
         ;;
@@ -719,18 +785,19 @@ colima_main() (
     die 'LIMA_HOME points outside the Colima configuration home.'
   fi
   export LIMA_HOME=$colima_home/_lima
-  local state_path
-  for state_path in "$colima_home/$colima_profile/colima.yaml" "$colima_home/_store" \
-    "$LIMA_HOME" "$LIMA_HOME/$colima_context" "$LIMA_HOME/$colima_context/lima.yaml" \
-    "$LIMA_HOME/_disks" "$LIMA_HOME/_disks/$colima_context" "$LIMA_HOME/_disks/$colima_context/datadisk"; do
+  local state_path colima_config=$colima_profile_dir/colima.yaml
+  local colima_vm_dir=$LIMA_HOME/$colima_context colima_disk_dir=$LIMA_HOME/_disks/$colima_context
+  # Native start, resize and delete can follow links before writing to these paths.
+  for state_path in "$colima_config" "$colima_home/_store" "$LIMA_HOME" "$colima_vm_dir" "$colima_vm_dir/lima.yaml" \
+    "$LIMA_HOME/_disks" "$colima_disk_dir" "$colima_disk_dir/datadisk"; do
     [[ ! -L $state_path ]] || die "Refusing a symbolic link in the dedicated Colima state: $state_path"
   done
   if [[ -e $LIMA_HOME && (! -d $LIMA_HOME || ! -r $LIMA_HOME || ! -x $LIMA_HOME) ]]; then
     die 'Cannot inspect the Colima Lima home.'
   fi
-  unset DOCKER_CONTEXT DOCKER_HOST COLIMA_SAVE_CONFIG
+  unset DOCKER_CONTEXT DOCKER_HOST COLIMA_PROFILE COLIMA_SAVE_CONFIG
   local -a colima=(colima --profile "$colima_profile")
-  local vm_record vm_state disk_bytes
+  local vm_record vm_state disk_bytes=unknown
   read_colima_vm
 
   if [[ $operation == status ]]; then
@@ -746,8 +813,19 @@ colima_main() (
     esac
   fi
   command -v docker >/dev/null || die 'Docker CLI is required to verify the dedicated context.'
-  verify_colima_context
   verify_colima_vm
+  if [[ $operation == start && $vm_state == Running ]]; then
+    start_colima
+    return
+  fi
+  # Colima regenerates its SSH include even with ~/.ssh/config changes disabled.
+  [[ ! -L $colima_home/ssh_config ]] ||
+    die 'Refusing a symbolic link at the SSH configuration generated by Colima.'
+  verify_colima_context
+  if [[ $operation == start || $operation == restart ]]; then
+    read_colima_disk
+    verify_colima_disk_runtime
+  fi
 
   case $operation in
     start) start_colima ;;
@@ -755,10 +833,7 @@ colima_main() (
     restart)
       if [[ $vm_state == Running ]]; then
         # Check restart prerequisites before stopping an existing running VM.
-        [[ -s $colima_home/$colima_profile/colima.yaml ]] ||
-          die "Cannot find the saved configuration for '$colima_profile'."
-        read_colima_disk
-        verify_colima_disk_runtime
+        [[ -s $colima_config ]] || colima_recovery 'Cannot find the saved VM configuration.'
         stop_colima
       fi
       [[ $vm_state == Stopped ]] || die "Cannot restart '$colima_profile' from state '$vm_state'."
@@ -772,7 +847,7 @@ docker_main() (
   local operation=$1
   shift
   repo_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-  local username='' dev_home identity_suffix='' option
+  local username='' dev_home identity_suffix='' option seen_options=' '
   ubuntu=26.04
   platform=
   uid=1000
@@ -787,16 +862,15 @@ docker_main() (
   local -a docker=(docker) build
   while (($#)); do
     option=$1
+    remember_option "$option"
     case $option in
       --context)
         need_value "$@"
-        [[ -z $context ]] || die "Duplicate option: $option"
         context=$2
         shift 2
         ;;
       --user)
         need_value "$@"
-        [[ -z $username ]] || die 'Duplicate option: --user'
         bash "$repo_dir/scripts/setup.sh" validate-user "$2"
         username=$2
         shift 2
@@ -1008,14 +1082,10 @@ case $target:$operation in
   *) die "Unknown command for $target: $operation. See $target --help." ;;
 esac
 
-if [[ $target == colima ]]; then
-  if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
-    colima_usage "$operation"
-  else
-    colima_main "$operation" "$@"
-  fi
-elif (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
-  docker_usage "$operation"
+if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
+  if [[ $target == colima ]]; then colima_usage "$operation"; else docker_usage "$operation"; fi
+elif [[ $target == colima ]]; then
+  colima_main "$operation" "$@"
 else
   docker_main "$operation" "$@"
 fi
