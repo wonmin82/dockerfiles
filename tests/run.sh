@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+cd -- "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+scripts=(scripts/docker-env.sh scripts/entrypoint.sh scripts/install-packages.sh
+  scripts/public-key.sh scripts/setup.sh tests/run.sh)
+
+missing=0
+for tool in bash shellcheck shfmt hadolint actionlint awk; do
+  if ! command -v "$tool" >/dev/null; then
+    printf 'Missing required static validation tool: %s\n' "$tool" >&2
+    missing=1
+  fi
+done
+((missing == 0)) || exit 1
+
+for file in .dockerignore .gitignore .github/workflows/ci.yml AGENTS.md README.md Dockerfile \
+  config/sshd.conf packages/common.txt packages/llvm.txt "${scripts[@]}"; do
+  if [[ ! -f $file ]]; then
+    printf 'Required repository file is missing: %s\n' "$file" >&2
+    exit 1
+  fi
+done
+
+printf 'Checking Bash syntax\n'
+for script in "${scripts[@]}"; do
+  bash -n "$script"
+done
+
+printf 'Running ShellCheck\n'
+shellcheck -x "${scripts[@]}"
+printf 'Checking shell formatting\n'
+shfmt -i 2 -ci -d "${scripts[@]}"
+printf 'Running Hadolint\n'
+hadolint Dockerfile
+printf 'Running actionlint\n'
+actionlint -color .github/workflows/ci.yml
+
+printf 'Checking package manifests\n'
+awk '
+  /^#/ || /^$/ { next }
+  {
+    package = $0
+    placeholders = gsub(/@VERSION@/, "1", package)
+    llvm = FILENAME == "packages/llvm.txt"
+    if (package !~ /^[a-z0-9][a-z0-9.+-]+$/ || placeholders != llvm) {
+      printf "%s:%d: invalid package or version placeholder: %s\n", FILENAME, FNR, $0
+      failed = 1
+    }
+    if (seen[$0]++) {
+      printf "%s:%d: duplicate package: %s\n", FILENAME, FNR, $0
+      failed = 1
+    }
+    count[FILENAME]++
+  }
+  END {
+    if (!count["packages/common.txt"] || !count["packages/llvm.txt"]) {
+      print "Both package manifests must contain packages."
+      failed = 1
+    }
+    exit failed
+  }
+' packages/common.txt packages/llvm.txt
+printf 'Static validation passed\n'
