@@ -42,7 +42,7 @@ jobs:
           fetch https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-linux-x86_64 \
             c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507 "$tools_bin/hadolint"
           fetch https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
-            8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387a3d8 actionlint.tar.gz
+            8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 actionlint.tar.gz
 
           tar -xJf shellcheck.tar.xz -C "$tools_bin" --strip-components=1 shellcheck-v0.12.0/shellcheck
           tar -xzf actionlint.tar.gz -C "$tools_bin" actionlint
