@@ -8,10 +8,11 @@ own image tag and container. Container data survives restarts.
 ## Requirements and supported targets
 
 Use macOS or Linux with Bash 3.2 or later, Git, OpenSSH client tools, and a current
-local Docker Engine with BuildKit. Start your Engine before using the CLI. On
-Apple Silicon, Colima is the primary target. The CLI also uses the standard
-Docker interfaces available on Docker Desktop and Linux. Select or start your
-Docker environment using its own tools.
+local Docker Engine with BuildKit. On macOS, the default Engine is the dedicated
+Colima profile. Colima management requires Colima 0.9.0 or newer, its compatible
+Lima CLI, Docker CLI, and jq for structured state and disk checks. On Linux, start
+your Docker Engine with your usual tools. Docker Desktop and other local Engines
+can be selected with an explicit context.
 
 | Ubuntu | `linux/arm64` SSH port | `linux/amd64` SSH port |
 | --- | ---: | ---: |
@@ -27,13 +28,23 @@ and GPU integration are outside the supported scope.
 
 ## Quick start
 
-From this repository, run the following on the host.
+On macOS, start the dedicated VM, then create your development container.
 
 ```bash
-./scripts/docker-env.sh build
-./scripts/docker-env.sh create
-./scripts/docker-env.sh start
-./scripts/docker-env.sh ssh --forward-agent
+./scripts/docker-env.sh colima start
+./scripts/docker-env.sh docker build
+./scripts/docker-env.sh docker create
+./scripts/docker-env.sh docker start
+./scripts/docker-env.sh docker ssh --forward-agent
+```
+
+On Linux, with Docker already running:
+
+```bash
+./scripts/docker-env.sh docker build
+./scripts/docker-env.sh docker create
+./scripts/docker-env.sh docker start
+./scripts/docker-env.sh docker ssh
 ```
 
 `create` copies one public key. It first uses `--ssh-public-key PATH` if
@@ -44,15 +55,23 @@ container generates its host keys on first start and keeps them across restarts.
 Check its fingerprint before accepting the first connection.
 
 `start` returns once Docker accepts startup. If SSH is unavailable, inspect
-`docker logs CONTAINER` on the same Engine for initialization errors. Address
+`docker --context colima-dockerfiles logs CONTAINER` on macOS,
+or `docker logs CONTAINER` on the selected Engine for initialization errors. Address
 port conflicts at `create` or `start` by freeing the port or creating the
 container with an explicit `--ssh-port`.
 
 ## Commands and options
 
 ```text
-./scripts/docker-env.sh [--context NAME] COMMAND [OPTIONS]
+./scripts/docker-env.sh <target> <command> [options]
 ```
+
+Use the `colima` target for the VM and the `docker` target for the development
+image and container. When migrating from the previous CLI, add `docker` before
+the command and place `--context` after it. Top-level, target, and command
+`--help` work without Docker or Colima.
+
+### Docker commands
 
 | Command | Behavior | Command-specific options |
 | --- | --- | --- |
@@ -68,9 +87,17 @@ container with an explicit `--ssh-port`.
 | `remove-image` | Remove the managed image tag after checking for container references | |
 | `help` | Print help without Docker | |
 
-Use `-h` or `--help` for help. Place `--context NAME` before the command.
-Without it, the CLI uses Docker's configured connection. The CLI uses the
-selected Engine's bundled builder and leaves global Docker settings intact.
+Put `--context NAME` after any Docker command. On macOS the default is
+`colima-dockerfiles`, and an unavailable default Engine produces an error with
+the Colima start command. On Linux the CLI uses the existing Docker connection
+settings. An explicit context takes precedence on either OS, including over
+`DOCKER_HOST` and `DOCKER_CONTEXT`. The CLI uses the selected Engine's bundled
+builder in the requested build process.
+
+```bash
+./scripts/docker-env.sh docker build --context colima
+./scripts/docker-env.sh docker status --context desktop-linux
+```
 
 Pass these selectors after every command for the same environment.
 
@@ -81,15 +108,15 @@ Pass these selectors after every command for the same environment.
 | `--uid UID`, `--gid GID` | Nonzero developer IDs, both default to `1000` |
 
 ```bash
-./scripts/docker-env.sh build --ubuntu 24.04
-./scripts/docker-env.sh create --ubuntu 24.04
-./scripts/docker-env.sh start --ubuntu 24.04
-./scripts/docker-env.sh ssh --ubuntu 24.04
+./scripts/docker-env.sh docker build --ubuntu 24.04
+./scripts/docker-env.sh docker create --ubuntu 24.04
+./scripts/docker-env.sh docker start --ubuntu 24.04
+./scripts/docker-env.sh docker ssh --ubuntu 24.04
 
-./scripts/docker-env.sh build --platform linux/amd64
-./scripts/docker-env.sh create --platform linux/amd64
-./scripts/docker-env.sh start --platform linux/amd64
-./scripts/docker-env.sh ssh --platform linux/amd64
+./scripts/docker-env.sh docker build --platform linux/amd64
+./scripts/docker-env.sh docker create --platform linux/amd64
+./scripts/docker-env.sh docker start --platform linux/amd64
+./scripts/docker-env.sh docker ssh --platform linux/amd64
 ```
 
 For Ubuntu 26.04 ARM64, the tag is `docker-ubuntu:26.04-arm64` and the
@@ -98,6 +125,81 @@ container and hostname are `docker-ubuntu-26.04-arm64`. Nondefault IDs add
 operating. Use one management command at a time for a given environment.
 `remove` and `remove-image` succeed when their respective targets are absent.
 The CLI surfaces Engine connection and permission errors.
+
+### Colima commands
+
+| Command | Behavior | Options |
+| --- | --- | --- |
+| `start` | Create the reserved VM or start the existing one | `--disk SIZE`, `--cpus COUNT`, `--memory SIZE` |
+| `stop` | Stop the VM and its Docker Engine | |
+| `restart` | Restart the existing VM with its saved resources | |
+| `status` | Show the profile, VM state, runtime, architecture, resources, context, and runtime disk | |
+| `remove` | Remove the stopped VM through Colima's interactive delete | `--data` |
+| `help` | Show Colima help | |
+
+The project reserves the `dockerfiles` profile and its `colima-dockerfiles`
+Docker context. New VMs use the Docker runtime, the native architecture, Colima's
+CPU, memory and VM type defaults, and a 40 GiB Docker data disk. Colima sizes
+the separate VM system disk using its own default. Start options accept positive
+integers, with memory and disk sizes in GiB. Kubernetes and context activation
+are disabled. New VMs use Colima's built-in defaults in place of any shared
+profile template. VM starts leave the user's SSH config and active Docker context
+alone. The CLI operates on the reserved profile in Colima's configuration home,
+including its standard `_lima` subdirectory. It refuses a `LIMA_HOME` pointing
+elsewhere because the VM and the Docker socket could belong to different setups.
+
+```bash
+./scripts/docker-env.sh colima start --cpus 8 --memory 16 --disk 80
+```
+
+Starting a stopped existing VM uses its saved settings for omitted options.
+Starting a running VM is a no-op when no resource options were supplied.
+Stop it before changing resources. For an existing separate data disk, capacity
+can only grow. The CLI checks Lima's actual capacity and confirms that the new
+capacity was applied. Existing VMs with the older combined system and Docker
+disk layout do not support disk resizing through this CLI. A VM recreated from
+a retained disk uses that disk's current capacity. Start it before requesting an
+expansion, then stop it and specify the new capacity.
+
+For daily use on macOS, start the VM and container deliberately and connect.
+
+```bash
+./scripts/docker-env.sh colima start
+./scripts/docker-env.sh docker start
+./scripts/docker-env.sh docker ssh --forward-agent
+```
+
+To shut down:
+
+```bash
+./scripts/docker-env.sh docker stop
+./scripts/docker-env.sh colima stop
+```
+
+Stopping Colima also stops any other containers using that VM's Docker Engine.
+Colima removes the profile's context at shutdown and recreates it on startup.
+If that context is active, select another context yourself before stopping,
+restarting, or removing the VM. Other profiles and Docker Engines have
+independent lifecycles.
+
+Before removing the VM, stop it. With Colima 0.9 or later, normal `colima remove`
+preserves the separate Docker runtime disk on a compatible profile and removes
+the VM and its local files. An older combined-disk profile can lose Docker data
+on ordinary VM removal. Use `colima status` to see whether the separate disk is present.
+See [Colima's data persistence documentation](https://colima.run/docs/configuration/#data-persistence).
+
+For complete removal:
+
+```bash
+./scripts/docker-env.sh colima stop
+./scripts/docker-env.sh colima remove --data
+```
+
+Colima prompts before deletion. Images, containers, volumes, build cache,
+container-local source, settings, and other development data in that VM can be
+lost. Host workspace files survive. The same command can delete a verified
+Docker disk retained by an earlier VM removal. The CLI reports unverifiable disk
+ownership or incomplete deletion as errors.
 
 ## SSH and Git
 
@@ -111,12 +213,12 @@ To verify an SSH host-key prompt, use the same Docker Engine and trusted
 container. For an ED25519 prompt on the default ARM64 environment:
 
 ```bash
-docker exec docker-ubuntu-26.04-arm64 \
+docker --context colima-dockerfiles exec docker-ubuntu-26.04-arm64 \
   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
 Compare the key type and SHA256 fingerprint shown by SSH with that output.
-For another key type use the matching `ssh_host_*_key.pub` file. A recreated
+On Linux, use your selected Docker connection settings. For another key type use the matching `ssh_host_*_key.pub` file. A recreated
 container has new keys. Verify its fingerprint over Docker before removing
 the old host entry with `ssh-keygen -R '[127.0.0.1]:11022'`. Use the actual
 connected address and port for other environments. Verify the new fingerprint
@@ -149,7 +251,7 @@ By default the container has no host bind mount. To share a project, create
 the container with an existing host directory.
 
 ```bash
-./scripts/docker-env.sh create --workspace "$HOME/work/my-project"
+./scripts/docker-env.sh docker create --workspace "$HOME/work/my-project"
 ```
 
 This mounts that directory read/write at `/workspace` and leaves the login
@@ -170,11 +272,11 @@ seen by Docker depends on the host and VM sharing configuration.
 
 Back up the container before removing it. Git push protects commits and refs
 you actually push. Use `docker cp` for untracked and uncommitted source,
-local-only Git state, history, Atuin data, and settings. For example, on the
-same Engine:
+local-only Git state, history, Atuin data, and settings. For example, with the
+dedicated Colima context on macOS:
 
 ```bash
-docker cp docker-ubuntu-26.04-arm64:/home/developer ./developer-backup
+docker --context colima-dockerfiles cp docker-ubuntu-26.04-arm64:/home/developer ./developer-backup
 ```
 
 Record or export container-installed packages and runtimes separately as needed.
@@ -223,19 +325,19 @@ The standard build reuses unchanged system layers. Force a fresh base and
 package update when needed:
 
 ```bash
-./scripts/docker-env.sh build
-./scripts/docker-env.sh build --pull --no-cache
-./scripts/docker-env.sh status
+./scripts/docker-env.sh docker build
+./scripts/docker-env.sh docker build --pull --no-cache
+./scripts/docker-env.sh docker status
 ```
 
 A rebuilt tag leaves an existing container on its original image ID. After
 backing up or pushing your work, replace the container to use the new image:
 
 ```bash
-./scripts/docker-env.sh stop
-./scripts/docker-env.sh remove
-./scripts/docker-env.sh create
-./scripts/docker-env.sh start
+./scripts/docker-env.sh docker stop
+./scripts/docker-env.sh docker remove
+./scripts/docker-env.sh docker create
+./scripts/docker-env.sh docker start
 ```
 
 Repeat any original workspace, key, or SSH port options at recreation.
@@ -244,7 +346,7 @@ Inspect disk usage and old image IDs with `docker system df` and
 managed tag. Review older untagged images separately before any manual removal.
 
 ```bash
-./scripts/docker-env.sh remove-image
+./scripts/docker-env.sh docker remove-image
 ```
 
 ### Legacy package changes
@@ -276,6 +378,8 @@ runs.
 
 For repository implementation and validation, use existing host tools only.
 Do not install, upgrade, or remove software, change host configuration, or
-use a Docker build, image pull, or container run as a verification workaround.
+use a Colima VM operation, Docker build, image pull, or container run as a
+verification workaround.
 Run available static checks locally and use CI for the full suite. Static
-checks do not exercise image builds, dotfiles installers, or SSH sessions.
+checks do not exercise Colima VM lifecycle or resource changes, Docker image
+builds, dotfiles installers, or SSH sessions.

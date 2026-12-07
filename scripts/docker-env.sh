@@ -1,9 +1,71 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+readonly colima_profile=dockerfiles
+readonly colima_context=colima-$colima_profile
+readonly colima_default_disk=40
+readonly gib=1073741824
+
 usage() {
   cat <<'HELP'
-Usage: docker-env.sh [--context NAME] COMMAND [OPTIONS]
+Usage: docker-env.sh <target> <command> [options]
+
+Targets:
+  colima    Manage the dedicated Colima VM (macOS only)
+  docker    Manage development images and containers
+
+Examples:
+  docker-env.sh colima start
+  docker-env.sh docker build
+  docker-env.sh docker create
+  docker-env.sh docker start
+  docker-env.sh docker ssh
+
+Run '<target> --help' for more information.
+HELP
+}
+
+colima_usage() {
+  if [[ -z ${1:-} ]]; then
+    cat <<'HELP'
+Usage: docker-env.sh colima <command> [options]
+
+Commands:
+  start     Create or start the dedicated VM
+  stop      Stop the VM
+  restart   Restart an existing VM
+  status    Show the VM and runtime disk state
+  remove    Delete the stopped VM, optionally including its Docker data
+  help      Show this help
+HELP
+    printf '\nProfile: %s. Docker context: %s. macOS only.\n' "$colima_profile" "$colima_context"
+    return
+  fi
+  case $1 in
+    start)
+      printf 'Usage: docker-env.sh colima start [--disk SIZE] [--cpus COUNT] [--memory SIZE]\n\n'
+      printf '  --disk SIZE     Docker data disk in GiB (default for new disks: %s)\n' "$colima_default_disk"
+      printf '  --cpus COUNT    Number of vCPUs (Colima default for a new VM)\n'
+      printf '  --memory SIZE   Memory in GiB (Colima default for a new VM)\n'
+      printf '\nA stopped VM keeps its existing settings unless a resource is specified. Disk changes only expand the disk.\n'
+      ;;
+    remove)
+      printf 'Usage: docker-env.sh colima remove [--data]\n\n'
+      printf '  --data   Also remove Docker data. Colima prompts for confirmation.\n'
+      ;;
+    *)
+      printf 'Usage: docker-env.sh colima %s\n\n' "$1"
+      printf 'Profile: %s. This command takes no options.\n' "$colima_profile"
+      ;;
+  esac
+}
+
+docker_usage() {
+  if [[ -n ${1:-} ]]; then
+    printf 'Usage: docker-env.sh docker %s [options]\n' "$1"
+  else
+    cat <<'HELP'
+Usage: docker-env.sh docker <command> [options]
 
 Commands:
   build         Build or update the managed image tag
@@ -17,22 +79,47 @@ Commands:
   remove        Remove the stopped container and its container-local data
   remove-image  Remove the managed image tag when unused
   help          Show this help
+HELP
+  fi
+  printf '\nOptions after the command:\n'
+  printf '  --context NAME      Docker context (macOS default: %s, Linux: existing Docker settings)\n' "$colima_context"
+  cat <<'HELP'
+  --ubuntu VERSION    26.04 (default) or 24.04
+  --platform PLATFORM linux/arm64 or linux/amd64 (default: Engine native)
+  --uid UID           Developer UID (default: 1000)
+  --gid GID           Developer GID (default: 1000)
+HELP
+  case ${1:-} in
+    '') printf '\nRun a command with --help to see its specific options.\n' ;;
+    build)
+      cat <<'HELP'
 
-Environment options after COMMAND:
-  --ubuntu VERSION      26.04 (default) or 24.04
-  --platform PLATFORM   linux/arm64 or linux/amd64 (default: Engine native)
-  --uid UID             Developer UID (default: 1000)
-  --gid GID             Developer GID (default: 1000)
+  --pull               Check for a newer base image
+  --no-cache           Rebuild image layers
+HELP
+      ;;
+    create)
+      cat <<'HELP'
 
-build:  --pull  --no-cache
-create: --workspace PATH  --ssh-port PORT  --ssh-bind ADDRESS  --ssh-public-key PATH
-ssh:    --identity-file PATH  --forward-agent
+  --workspace PATH     Bind an existing directory to /workspace (default: none)
+  --ssh-port PORT      Published SSH port (defaults below)
+  --ssh-bind ADDRESS   Published SSH bind address (default: 127.0.0.1)
+  --ssh-public-key PATH
+                       OpenSSH public key (default: first existing id_ed25519.pub,
+                       id_ecdsa.pub, or id_rsa.pub in ~/.ssh)
 
-Default SSH bind: 127.0.0.1
 Default SSH ports: 26.04 arm64 11022, 26.04 amd64 12022,
                    24.04 arm64 13022, 24.04 amd64 14022
-Use -h or --help for help without contacting Docker.
 HELP
+      ;;
+    ssh)
+      cat <<'HELP'
+
+  --identity-file PATH  Restrict authentication to the supplied identity (default: OpenSSH selection)
+  --forward-agent       Forward the local SSH agent (default: off)
+HELP
+      ;;
+  esac
 }
 
 die() {
@@ -294,169 +381,592 @@ remove_image() {
   "${docker[@]}" image rm --no-prune "$image_tag"
 }
 
-docker=(docker)
-if [[ ${1:-} == --context ]]; then
-  need_value "$@"
-  docker+=(--context "$2")
-  shift 2
-fi
+colima_paths() {
+  local default_home="${HOME:?HOME is required for Colima}/.colima"
+  # Follow Colima's config-home precedence without creating any directories here.
+  if [[ -n ${COLIMA_HOME:-} && -e $COLIMA_HOME ]]; then
+    colima_home=$COLIMA_HOME
+  elif [[ -e $default_home || ! ${XDG_CONFIG_HOME+x} ]]; then
+    colima_home=$default_home
+  else
+    colima_home=$XDG_CONFIG_HOME/colima
+  fi
+  colima_home=${colima_home%/}
+  [[ $colima_home == /* && $colima_home != *[[:cntrl:]]* ]] ||
+    die 'The Colima configuration home must be an absolute path.'
+  if [[ -e $colima_home && ! -d $colima_home ]]; then
+    die 'The Colima configuration home is not a directory.'
+  fi
+  colima_socket=$colima_home/$colima_profile/docker.sock
+  [[ ! -L $colima_home/$colima_profile && ! -L $colima_socket ]] ||
+    die "Refusing a symbolic link at the dedicated Colima profile or socket: $colima_socket"
+}
+
+colima_context_endpoint() {
+  docker context inspect "$colima_context" --format '{{.Endpoints.docker.Host}}'
+}
+
+verify_colima_context() {
+  local contexts endpoint
+  contexts=$(docker context ls --format '{{.Name}}') || die 'Cannot read Docker contexts.'
+  if [[ $'\n'$contexts$'\n' == *$'\n'"$colima_context"$'\n'* ]]; then
+    endpoint=$(colima_context_endpoint) || die "Cannot inspect Docker context '$colima_context'."
+    [[ $endpoint == "unix://$colima_socket" ]] ||
+      die "Docker context '$colima_context' points outside the dedicated Colima profile."
+  elif [[ ${1:-} == required ]]; then
+    die "Colima started without creating Docker context '$colima_context'."
+  fi
+}
+
+protect_active_colima_context() {
+  local active
+  active=$(docker context show) || die 'Cannot verify the active Docker context.'
+  [[ $active != "$colima_context" && $environment_context != "$colima_context" ]] ||
+    die "Docker context '$colima_context' is active. Select another context yourself before stopping or deleting the VM."
+}
+
+# Colima and Lima emit one JSON object per record, even with a single profile.
+colima_record() {
+  jq -cs --arg name "$1" '
+    if all(.[]; type == "object" and (.name | type == "string")) then
+      map(select(.name == $name))
+      | if length > 1 then error("duplicate record") else .[0] // empty end
+    else error("invalid record shape") end
+  '
+}
+
+read_colima_vm() {
+  local records
+  vm_state=Absent
+  vm_record=
+  # Targeted Lima listings can exit nonzero for an absent name. An existing
+  # instance directory requires a readable Colima record before we can act.
+  [[ -e $LIMA_HOME/$colima_context ]] || return 0
+  records=$("${colima[@]}" list --json) || die "Cannot list Colima profile '$colima_profile'."
+  vm_record=$(colima_record "$colima_profile" <<<"$records") || die 'Cannot parse Colima profile state.'
+  [[ -n $vm_record ]] || die "Lima has an instance directory for '$colima_profile' without a readable Colima record."
+  vm_state=$(jq -er '.status | strings | select(length > 0)' <<<"$vm_record") ||
+    die "Cannot determine the state of Colima profile '$colima_profile'."
+}
+
+read_colima_disk() {
+  local records disk_record attachment
+  disk_bytes=
+  [[ (-d $LIMA_HOME/_disks && -r $LIMA_HOME/_disks && -x $LIMA_HOME/_disks) || ! -e $LIMA_HOME/_disks ]] ||
+    die 'Cannot inspect the Colima runtime disk directory.'
+  [[ -e $LIMA_HOME/_disks/$colima_context ]] || return 0
+  records=$(limactl disk list --json "$colima_context") ||
+    die "Cannot list the Colima runtime disk for '$colima_profile'."
+  disk_record=$(colima_record "$colima_context" <<<"$records") || die 'Cannot parse Lima disk state.'
+  if [[ -z $disk_record ]]; then
+    # Lima can log an unreadable disk and omit it from a successful list operation.
+    [[ ! -e $LIMA_HOME/_disks/$colima_context && ! -L $LIMA_HOME/_disks/$colima_context ]] ||
+      die "A disk directory exists for '$colima_profile', but Lima did not report its state."
+    return 0
+  fi
+  attachment=$(jq -er '.instance | strings' <<<"$disk_record") || die 'Cannot determine which VM uses the runtime disk.'
+  [[ -z $attachment || ($attachment == "$colima_context" && $vm_state != Absent) ]] ||
+    die "The runtime disk is attached to an unexpected Lima instance: $attachment"
+  disk_bytes=$(jq -er '.size | numbers | select(. > 0 and . <= 9007199254740991 and . == floor)' <<<"$disk_record") ||
+    die 'Cannot determine the actual runtime disk capacity.'
+}
+
+verify_colima_disk_runtime() {
+  # A detached disk has no Colima list record. Check Colima's own runtime marker.
+  local state_file=$colima_home/_store/$colima_context.json
+  if [[ -n $disk_bytes ]]; then
+    if [[ ! -f $state_file || -L $state_file ]] ||
+      ! jq -es 'length == 1 and .[0].disk_formatted == true and .[0].disk_runtime == "docker"' "$state_file" >/dev/null; then
+      die "Cannot verify that the runtime disk for '$colima_profile' belongs to Docker."
+    fi
+  elif [[ $vm_state == Absent && (-e $state_file || -L $state_file) ]]; then
+    if [[ ! -f $state_file || -L $state_file ]] ||
+      ! jq -es 'length == 1 and (.[0] | type == "object" and .disk_formatted != true)' "$state_file" >/dev/null; then
+      die "Colima's metadata for '$colima_profile' cannot be reconciled with the missing runtime disk."
+    fi
+  fi
+}
+
+verify_colima_vm() {
+  local info
+  if [[ $vm_state != Absent ]]; then
+    jq -e '.runtime == "docker"' <<<"$vm_record" >/dev/null ||
+      die "Profile '$colima_profile' must use Docker with Kubernetes disabled."
+  fi
+  if [[ $vm_state == Running ]]; then
+    info=$("${colima[@]}" status --json) || die "Cannot query the running Colima profile '$colima_profile'."
+    jq -e --arg socket "unix://$colima_socket" \
+      '.runtime == "docker" and .docker_socket == $socket and .kubernetes == false' <<<"$info" >/dev/null ||
+      die "The running profile '$colima_profile' does not match the dedicated Docker environment."
+  fi
+}
+
+start_colima() {
+  local requested_disk=$disk configured_disk
+  local -a command=("${colima[@]}" start --activate=false --ssh-config=false --kubernetes=false)
+  if [[ $vm_state == Running ]]; then
+    [[ -z $disk && -z $cpus && -z $memory ]] ||
+      die "Stop '$colima_profile' before requesting resource changes."
+    printf "Colima profile '%s' is already running.\n" "$colima_profile"
+    return
+  fi
+  read_colima_disk
+  verify_colima_disk_runtime
+  if [[ $vm_state == Absent ]]; then
+    [[ ! -e $colima_home/$colima_profile/colima.yaml && ! -L $colima_home/$colima_profile/colima.yaml &&
+      ! -S $colima_socket ]] ||
+      die "A configuration or socket exists for '$colima_profile' without a VM. Inspect it with Colima first."
+    # A reusable runtime disk is not resized by Colima's first-start path.
+    if [[ -n $disk_bytes ]]; then
+      ((disk_bytes % gib == 0)) || die 'The retained disk capacity is not a whole number of GiB.'
+      requested_disk=$((disk_bytes / gib))
+      [[ -z $disk || $disk == "$requested_disk" ]] ||
+        die 'Start with the retained disk first. Stop the VM before requesting an expansion.'
+    else
+      requested_disk=${disk:-$colima_default_disk}
+    fi
+    command+=(--runtime docker --template=false)
+  else
+    [[ $vm_state == Stopped ]] || die "Cannot start '$colima_profile' from state '$vm_state'."
+    [[ -s $colima_home/$colima_profile/colima.yaml ]] ||
+      die "Cannot find the saved configuration for '$colima_profile'."
+    if [[ -n $disk ]]; then
+      [[ -n $disk_bytes ]] || die 'Disk expansion requires a separate Colima runtime disk.'
+      ((disk * gib >= disk_bytes)) || die 'The requested disk size would shrink the Docker data disk.'
+      configured_disk=$(jq -er '.disk | numbers | select(. > 0 and . <= 9007199254740991 and . == floor)' <<<"$vm_record") ||
+        die 'Cannot determine the configured disk size.'
+      # Colima decides whether to resize from its saved instance size.
+      if ((disk * gib != disk_bytes && disk * gib <= configured_disk)); then
+        die 'Colima cannot expand to that size from its recorded disk configuration.'
+      fi
+      if ((disk * gib > disk_bytes)); then
+        limactl disk resize --help >/dev/null || die 'This Lima version does not support disk expansion.'
+      fi
+    fi
+  fi
+  if [[ -n $requested_disk ]]; then command+=(--disk "$requested_disk"); fi
+  if [[ -n $cpus ]]; then command+=(--cpus "$cpus"); fi
+  if [[ -n $memory ]]; then command+=(--memory "$memory"); fi
+
+  "${command[@]}"
+  read_colima_vm
+  [[ $vm_state == Running ]] || die "Colima did not report '$colima_profile' running after start."
+  verify_colima_vm
+  verify_colima_context required
+
+  if [[ -n $requested_disk ]]; then
+    read_colima_disk
+    [[ $disk_bytes == "$((requested_disk * gib))" ]] ||
+      die "Colima started without applying the requested ${requested_disk} GiB Docker data disk."
+  fi
+  if ! jq -e --arg cpu "$cpus" --arg memory "$memory" --argjson gib "$gib" '
+    ($cpu == "" or .cpus == ($cpu | tonumber)) and
+    ($memory == "" or .memory == (($memory | tonumber) * $gib))
+  ' <<<"$vm_record" >/dev/null; then
+    die 'Colima started without applying the requested CPU or memory setting.'
+  fi
+}
+
+stop_colima() {
+  [[ $vm_state != Stopped ]] || return 0
+  [[ $vm_state == Running ]] || die "Cannot stop '$colima_profile' from state '$vm_state'."
+  protect_active_colima_context
+  "${colima[@]}" stop
+  read_colima_vm
+  [[ $vm_state == Stopped ]] || die "Colima did not report '$colima_profile' stopped."
+}
+
+show_colima() {
+  local info
+  read_colima_disk
+  printf 'Profile: %s\nVM state: %s\nDocker context: %s\n' "$colima_profile" "$vm_state" "$colima_context"
+  if [[ -n $vm_record ]]; then
+    jq -r --argjson gib "$gib" '
+      def capacity: if type == "number" and . > 0 then "\(. / $gib) GiB" else "unknown" end;
+      "Runtime: \(.runtime // "unknown")\nArchitecture: \(.arch // "unknown")\nCPU: \(.cpus // "unknown")\nMemory: \(.memory | capacity)\nConfigured disk: \(.disk | capacity)"
+    ' <<<"$vm_record"
+  fi
+  if [[ $vm_state == Running ]]; then
+    info=$("${colima[@]}" status --json) || die "Cannot query the running Colima profile '$colima_profile'."
+    jq -er '"VM type: \(.driver // "unknown")"' <<<"$info" || die 'Cannot parse running Colima status.'
+  fi
+  if [[ -n $disk_bytes ]]; then
+    jq -n --argjson bytes "$disk_bytes" --argjson gib "$gib" -r \
+      '"Separate runtime disk: \($bytes / $gib) GiB (\($bytes) bytes)"'
+  else
+    printf 'Separate runtime disk: absent\n'
+  fi
+}
+
+remove_colima() {
+  local previous_disk_bytes
+  local -a command=("${colima[@]}" delete)
+  [[ $vm_state != Running ]] || die "Stop '$colima_profile' before removing it."
+  [[ $vm_state == Stopped || $vm_state == Absent ]] || die "Cannot remove '$colima_profile' from state '$vm_state'."
+  read_colima_disk
+  if [[ $vm_state == Absent && ($delete_data == false || -z $disk_bytes) ]]; then
+    printf "No VM to remove for Colima profile '%s'.\n" "$colima_profile"
+    if [[ -n $disk_bytes ]]; then printf 'A retained runtime disk is still present.\n'; fi
+    return
+  fi
+  verify_colima_disk_runtime
+  protect_active_colima_context
+  previous_disk_bytes=$disk_bytes
+  if [[ $delete_data == true ]]; then
+    printf 'This can delete Docker images, containers, volumes, build cache, source code, settings, and development data.\n' >&2
+    command+=(--data)
+  elif [[ -n $disk_bytes ]]; then
+    printf 'Colima normally retains the separate Docker data disk. The VM and its local files will be removed.\n' >&2
+  else
+    printf 'No separate runtime disk was found. Removing this VM can also delete all of its Docker data.\n' >&2
+  fi
+  "${command[@]}"
+  read_colima_vm
+  read_colima_disk
+  [[ $vm_state == Absent ]] || die "Colima did not remove '$colima_profile'. The confirmation may have been declined."
+  if [[ $delete_data == true ]]; then
+    [[ -z $disk_bytes ]] || die 'The runtime disk still exists. Colima did not complete data removal.'
+  elif [[ -n $previous_disk_bytes && -z $disk_bytes ]]; then
+    die 'Colima removed the VM, but the previous runtime disk is no longer visible.'
+  elif [[ -n $disk_bytes ]]; then
+    printf 'The separate runtime disk remains.\n'
+  fi
+}
+
+colima_main() (
+  local operation=$1 option version
+  local environment_context=${DOCKER_CONTEXT:-}
+  shift
+  local disk='' cpus='' memory='' delete_data=false
+  while (($#)); do
+    option=$1
+    case $option in
+      --disk | --cpus | --memory)
+        [[ $operation == start ]] || die "$option is valid only for colima start."
+        need_value "$@"
+        # This bound keeps the largest GiB value exact in the JSON capacity checks.
+        if [[ ! $2 =~ ^[1-9][0-9]{0,6}$ ]] || (($2 > 8388607)); then
+          die "$option must be a positive integer no greater than 8388607."
+        fi
+        case $option in
+          --disk)
+            [[ -z $disk ]] || die "Duplicate option: $option"
+            disk=$2
+            ;;
+          --cpus)
+            [[ -z $cpus ]] || die "Duplicate option: $option"
+            cpus=$2
+            ;;
+          --memory)
+            [[ -z $memory ]] || die "Duplicate option: $option"
+            memory=$2
+            ;;
+        esac
+        shift 2
+        ;;
+      --data)
+        [[ $operation == remove ]] || die "$option is valid only for colima remove."
+        [[ $delete_data == false ]] || die "Duplicate option: $option"
+        delete_data=true
+        shift
+        ;;
+      *) die "Unknown option or argument for colima $operation: $option" ;;
+    esac
+  done
+
+  [[ $(uname -s) == Darwin ]] || die 'Colima management is supported only on macOS.'
+  command -v colima >/dev/null || die 'Colima is not installed. Install Colima manually before using this command.'
+  version=$(colima --version) || die 'Cannot read the installed Colima version.'
+  if [[ ! $version =~ ^colima\ version\ v?([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+    die "Cannot identify Colima's version: $version"
+  fi
+  if ((10#${BASH_REMATCH[1]} == 0 && 10#${BASH_REMATCH[2]} < 9)); then
+    die 'Colima 0.9.0 or newer is required for dedicated runtime disks and delete --data.'
+  fi
+  command -v limactl >/dev/null || die 'Lima CLI (limactl) is required for Colima disk inspection.'
+  command -v jq >/dev/null || die 'jq is required to read Colima and Lima JSON output.'
+  colima_paths
+  if [[ -n ${LIMA_HOME:-} && ${LIMA_HOME%/} != "$colima_home/_lima" ]]; then
+    die 'LIMA_HOME points outside the Colima configuration home.'
+  fi
+  export LIMA_HOME=$colima_home/_lima
+  local state_path
+  for state_path in "$colima_home/$colima_profile/colima.yaml" "$colima_home/_store" \
+    "$LIMA_HOME" "$LIMA_HOME/$colima_context" "$LIMA_HOME/$colima_context/lima.yaml" \
+    "$LIMA_HOME/_disks" "$LIMA_HOME/_disks/$colima_context" "$LIMA_HOME/_disks/$colima_context/datadisk"; do
+    [[ ! -L $state_path ]] || die "Refusing a symbolic link in the dedicated Colima state: $state_path"
+  done
+  if [[ -e $LIMA_HOME && (! -d $LIMA_HOME || ! -r $LIMA_HOME || ! -x $LIMA_HOME) ]]; then
+    die 'Cannot inspect the Colima Lima home.'
+  fi
+  unset DOCKER_CONTEXT DOCKER_HOST COLIMA_SAVE_CONFIG
+  local -a colima=(colima --profile "$colima_profile")
+  local vm_record vm_state disk_bytes
+  read_colima_vm
+
+  if [[ $operation == status ]]; then
+    show_colima
+    return
+  fi
+  if [[ $vm_state == Absent ]]; then
+    case $operation in
+      stop)
+        printf "No VM to stop for Colima profile '%s'.\n" "$colima_profile"; return
+        ;;
+      restart) die "Colima profile '$colima_profile' does not exist. Use colima start to create it." ;;
+    esac
+  fi
+  command -v docker >/dev/null || die 'Docker CLI is required to verify the dedicated context.'
+  verify_colima_context
+  verify_colima_vm
+
+  case $operation in
+    start) start_colima ;;
+    stop) stop_colima ;;
+    restart)
+      if [[ $vm_state == Running ]]; then
+        # Check restart prerequisites before stopping an existing running VM.
+        [[ -s $colima_home/$colima_profile/colima.yaml ]] ||
+          die "Cannot find the saved configuration for '$colima_profile'."
+        read_colima_disk
+        verify_colima_disk_runtime
+        stop_colima
+      fi
+      [[ $vm_state == Stopped ]] || die "Cannot restart '$colima_profile' from state '$vm_state'."
+      start_colima
+      ;;
+    remove) remove_colima ;;
+  esac
+)
+
+docker_main() (
+  local operation=$1
+  shift
+  ubuntu=26.04
+  platform=
+  uid=1000
+  gid=1000
+  workspace=
+  ssh_port=
+  ssh_bind=127.0.0.1
+  public_key=
+  identity=
+  agent=-a
+  local context='' pull=false no_cache=false
+  local -a docker=(docker) build
+  while (($#)); do
+    option=$1
+    case $option in
+      --context)
+        need_value "$@"
+        [[ -z $context ]] || die "Duplicate option: $option"
+        context=$2
+        shift 2
+        ;;
+      --ubuntu | --platform | --uid | --gid)
+        need_value "$@"
+        case $option in
+          --ubuntu)
+            [[ $2 == 24.04 || $2 == 26.04 ]] || die "Unsupported Ubuntu version: $2"
+            ubuntu=$2
+            ;;
+          --platform)
+            [[ $2 == linux/arm64 || $2 == linux/amd64 ]] || die "Unsupported platform: $2"
+            platform=$2
+            ;;
+          --uid)
+            valid_id "$2" || die "Invalid UID: $2"
+            uid=$2
+            ;;
+          --gid)
+            valid_id "$2" || die "Invalid GID: $2"
+            gid=$2
+            ;;
+        esac
+        shift 2
+        ;;
+      --workspace | --ssh-port | --ssh-bind | --ssh-public-key)
+        [[ $operation == create ]] || die "$option is valid only for create."
+        need_value "$@"
+        case $option in
+          --workspace) workspace=$2 ;;
+          --ssh-port)
+            valid_port "$2" || die "Invalid SSH port: $2"
+            ssh_port=$2
+            ;;
+          --ssh-bind)
+            valid_bind "$2" || die "Invalid SSH bind address: $2"
+            ssh_bind=$2
+            ;;
+          --ssh-public-key) public_key=$2 ;;
+        esac
+        shift 2
+        ;;
+      --identity-file)
+        [[ $operation == ssh ]] || die "$option is valid only for ssh."
+        need_value "$@"
+        identity=$2
+        shift 2
+        ;;
+      --forward-agent)
+        [[ $operation == ssh ]] || die "$option is valid only for ssh."
+        agent=-A
+        shift
+        ;;
+      --pull | --no-cache)
+        [[ $operation == build ]] || die "$option is valid only for build."
+        case $option in
+          --pull) pull=true ;;
+          --no-cache) no_cache=true ;;
+        esac
+        shift
+        ;;
+      *) die "Unknown option for $operation: $option" ;;
+    esac
+  done
+
+  command -v docker >/dev/null || die 'Docker CLI is required.'
+  local host_os native endpoint
+  host_os=$(uname -s)
+  if [[ $host_os == Darwin && -z $context ]]; then
+    context=$colima_context
+  fi
+  if [[ -n $context ]]; then
+    unset DOCKER_HOST DOCKER_CONTEXT
+    docker+=(--context "$context")
+  fi
+  if [[ $host_os == Darwin && $context == "$colima_context" ]]; then
+    colima_paths
+    endpoint=$(colima_context_endpoint) || colima_connection_error
+    [[ $endpoint == "unix://$colima_socket" ]] ||
+      die "Docker context '$context' points outside the dedicated Colima profile."
+  fi
+  if ! native=$("${docker[@]}" info --format '{{.Architecture}}'); then
+    if [[ $host_os == Darwin && $context == "$colima_context" ]]; then
+      colima_connection_error
+    fi
+    if [[ -n $context ]]; then
+      die "Cannot connect to Docker context '$context'."
+    fi
+    die 'Cannot connect to the configured Docker Engine.'
+  fi
+  build=("${docker[@]}" build)
+  if [[ $pull == true ]]; then build+=(--pull); fi
+  if [[ $no_cache == true ]]; then build+=(--no-cache); fi
+  if [[ -z $platform ]]; then
+    case $native in
+      x86_64 | amd64) platform=linux/amd64 ;;
+      aarch64 | arm64) platform=linux/arm64 ;;
+      *) die "Unsupported Docker Engine architecture: $native. Specify --platform for an available target." ;;
+    esac
+  fi
+  arch=${platform#linux/}
+  if [[ -z $ssh_port ]]; then
+    case $ubuntu-$arch in
+      26.04-arm64) ssh_port=11022 ;;
+      26.04-amd64) ssh_port=12022 ;;
+      24.04-arm64) ssh_port=13022 ;;
+      24.04-amd64) ssh_port=14022 ;;
+    esac
+  fi
+
+  suffix=$ubuntu-$arch
+  if [[ $uid != 1000 || $gid != 1000 ]]; then
+    suffix+=-u$uid-g$gid
+  fi
+  image_tag=docker-ubuntu:$suffix
+  container_name=docker-ubuntu-$suffix
+  repo_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+  label=io.github.wonmin82.dockerfiles
+  label_fields="{{index .Config.Labels \"$label.managed\"}}|{{index .Config.Labels \"$label.ubuntu\"}}"
+  label_fields+="|{{index .Config.Labels \"$label.architecture\"}}|{{index .Config.Labels \"$label.uid\"}}"
+  label_fields+="|{{index .Config.Labels \"$label.gid\"}}|{{index .Config.Labels \"$label.dotfiles-revision\"}}"
+
+  case $operation in
+    build) build_image ;;
+    create) create_container ;;
+    start)
+      require_container
+      if [[ $container_state != running ]]; then
+        "${docker[@]}" container start "$container_id" ||
+          die "Could not start $container_name. Check Docker's error, including any SSH port conflict."
+        printf 'Startup requested for %s. SSH availability depends on sshd initialization.\n' "$container_name"
+      fi
+      ;;
+    stop)
+      require_container
+      case $container_state in
+        created | exited | dead) ;;
+        *) "${docker[@]}" container stop "$container_id" ;;
+      esac
+      ;;
+    restart)
+      require_container
+      case $container_state in
+        created | exited | dead) "${docker[@]}" container start "$container_id" ;;
+        *) "${docker[@]}" container restart "$container_id" ;;
+      esac
+      printf 'Startup requested for %s. SSH availability depends on sshd initialization.\n' "$container_name"
+      ;;
+    ssh) connect_ssh ;;
+    shell)
+      require_running
+      exec_command=("${docker[@]}" container exec -i --user developer --workdir /home/developer)
+      if [[ -t 0 && -t 1 ]]; then
+        exec_command+=(-t)
+      fi
+      exec "${exec_command[@]}" "$container_id" /bin/zsh -l
+      ;;
+    status) show_status ;;
+    remove) remove_container ;;
+    remove-image) remove_image ;;
+  esac
+)
+
+colima_connection_error() {
+  printf "docker-env: Cannot connect to Docker context '%s'.\n\n" "$colima_context" >&2
+  printf 'Start the dedicated Colima environment first:\n  ./scripts/docker-env.sh colima start\n' >&2
+  exit 1
+}
+
 case ${1:-} in
-  -h | --help | help)
-    (($# == 1)) || die 'Help does not accept options.'
+  -h | --help)
+    (($# == 1)) || die 'Help does not accept additional arguments.'
     usage
     exit 0
     ;;
-  build | create | start | stop | restart | ssh | shell | status | remove | remove-image)
-    operation=$1
-    shift
+  colima | docker)
+    target=$1; shift
     ;;
-  '') die 'A command is required. See --help.' ;;
-  *) die "Unknown command: $1. See --help." ;;
+  '') die 'A target is required. See --help.' ;;
+  *) die "Unknown target: $1. See --help." ;;
 esac
 
-ubuntu=26.04
-platform=
-uid=1000
-gid=1000
-workspace=
-ssh_port=
-ssh_bind=127.0.0.1
-public_key=
-identity=
-agent=-a
-build=("${docker[@]}" build)
-while (($#)); do
-  option=$1
-  case $option in
-    -h | --help)
-      usage; exit 0
-      ;;
-    --ubuntu | --platform | --uid | --gid)
-      need_value "$@"
-      case $option in
-        --ubuntu)
-          [[ $2 == 24.04 || $2 == 26.04 ]] || die "Unsupported Ubuntu version: $2"
-          ubuntu=$2
-          ;;
-        --platform)
-          [[ $2 == linux/arm64 || $2 == linux/amd64 ]] || die "Unsupported platform: $2"
-          platform=$2
-          ;;
-        --uid)
-          valid_id "$2" || die "Invalid UID: $2"
-          uid=$2
-          ;;
-        --gid)
-          valid_id "$2" || die "Invalid GID: $2"
-          gid=$2
-          ;;
-      esac
-      shift 2
-      ;;
-    --workspace | --ssh-port | --ssh-bind | --ssh-public-key)
-      [[ $operation == create ]] || die "$option is valid only for create."
-      need_value "$@"
-      case $option in
-        --workspace) workspace=$2 ;;
-        --ssh-port)
-          valid_port "$2" || die "Invalid SSH port: $2"
-          ssh_port=$2
-          ;;
-        --ssh-bind)
-          valid_bind "$2" || die "Invalid SSH bind address: $2"
-          ssh_bind=$2
-          ;;
-        --ssh-public-key) public_key=$2 ;;
-      esac
-      shift 2
-      ;;
-    --identity-file)
-      [[ $operation == ssh ]] || die "$option is valid only for ssh."
-      need_value "$@"
-      identity=$2
-      shift 2
-      ;;
-    --forward-agent)
-      [[ $operation == ssh ]] || die "$option is valid only for ssh."
-      agent=-A
-      shift
-      ;;
-    --pull | --no-cache)
-      [[ $operation == build ]] || die "$option is valid only for build."
-      build+=("$option")
-      shift
-      ;;
-    *) die "Unknown option for $operation: $option" ;;
-  esac
-done
-
-command -v docker >/dev/null || die 'Docker CLI is required.'
-if [[ -z $platform ]]; then
-  native=$("${docker[@]}" info --format '{{.Architecture}}') || die 'Cannot query the selected Docker Engine.'
-  case $native in
-    x86_64 | amd64) platform=linux/amd64 ;;
-    aarch64 | arm64) platform=linux/arm64 ;;
-    *) die "Unsupported Docker Engine architecture: $native. Specify --platform for an available target." ;;
-  esac
-fi
-arch=${platform#linux/}
-if [[ -z $ssh_port ]]; then
-  case $ubuntu-$arch in
-    26.04-arm64) ssh_port=11022 ;;
-    26.04-amd64) ssh_port=12022 ;;
-    24.04-arm64) ssh_port=13022 ;;
-    24.04-amd64) ssh_port=14022 ;;
-  esac
-fi
-
-suffix=$ubuntu-$arch
-if [[ $uid != 1000 || $gid != 1000 ]]; then
-  suffix+=-u$uid-g$gid
-fi
-image_tag=docker-ubuntu:$suffix
-container_name=docker-ubuntu-$suffix
-repo_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
-label=io.github.wonmin82.dockerfiles
-label_fields="{{index .Config.Labels \"$label.managed\"}}|{{index .Config.Labels \"$label.ubuntu\"}}"
-label_fields+="|{{index .Config.Labels \"$label.architecture\"}}|{{index .Config.Labels \"$label.uid\"}}"
-label_fields+="|{{index .Config.Labels \"$label.gid\"}}|{{index .Config.Labels \"$label.dotfiles-revision\"}}"
-
-case $operation in
-  build) build_image ;;
-  create) create_container ;;
-  start)
-    require_container
-    if [[ $container_state != running ]]; then
-      "${docker[@]}" container start "$container_id" ||
-        die "Could not start $container_name. Check Docker's error, including any SSH port conflict."
-      printf 'Startup requested for %s. SSH availability depends on sshd initialization.\n' "$container_name"
-    fi
+case ${1:-} in
+  -h | --help | help)
+    (($# == 1)) || die 'Help does not accept additional arguments.'
+    if [[ $target == colima ]]; then colima_usage; else docker_usage; fi
+    exit 0
     ;;
-  stop)
-    require_container
-    case $container_state in
-      created | exited | dead) ;;
-      *) "${docker[@]}" container stop "$container_id" ;;
-    esac
-    ;;
-  restart)
-    require_container
-    case $container_state in
-      created | exited | dead) "${docker[@]}" container start "$container_id" ;;
-      *) "${docker[@]}" container restart "$container_id" ;;
-    esac
-    printf 'Startup requested for %s. SSH availability depends on sshd initialization.\n' "$container_name"
-    ;;
-  ssh) connect_ssh ;;
-  shell)
-    require_running
-    exec_command=("${docker[@]}" container exec -i --user developer --workdir /home/developer)
-    if [[ -t 0 && -t 1 ]]; then
-      exec_command+=(-t)
-    fi
-    exec "${exec_command[@]}" "$container_id" /bin/zsh -l
-    ;;
-  status) show_status ;;
-  remove) remove_container ;;
-  remove-image) remove_image ;;
+  '') die "A command is required. See $target --help." ;;
 esac
+
+operation=$1
+shift
+case $target:$operation in
+  colima:start | colima:stop | colima:restart | colima:status | colima:remove) ;;
+  docker:build | docker:create | docker:start | docker:stop | docker:restart | docker:status | docker:remove | docker:remove-image | docker:ssh | docker:shell) ;;
+  *) die "Unknown command for $target: $operation. See $target --help." ;;
+esac
+
+if [[ $target == colima ]]; then
+  if (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
+    colima_usage "$operation"
+  else
+    colima_main "$operation" "$@"
+  fi
+elif (($# == 1)) && [[ $1 == -h || $1 == --help ]]; then
+  docker_usage "$operation"
+else
+  docker_main "$operation" "$@"
+fi
