@@ -202,10 +202,9 @@ elsewhere because the VM and the Docker socket could belong to different setups.
 Starting a stopped existing VM uses its saved settings for omitted options.
 Starting a running VM without resource options leaves the VM running in place.
 Every successful start or restart verifies that the reserved profile is running
-with Docker, the dedicated context points to its socket, and the Docker Engine
-responds. If the VM is running and the Engine is unavailable, inspect
-`./scripts/docker-env.sh colima status` and decide whether to explicitly restart
-the VM. The CLI makes one connection check and leaves the VM running on failure.
+with Docker and Kubernetes disabled, the dedicated context points to its socket,
+and the Docker Engine responds. If the Engine is unavailable, inspect
+`./scripts/docker-env.sh colima status` before deciding whether to restart.
 Stop the VM before changing resources. For an existing separate data disk, capacity
 can only grow. The CLI checks Lima's actual capacity and confirms that the new
 capacity was applied. Existing VMs with the older combined system and Docker
@@ -229,6 +228,14 @@ To shut down:
 ```
 
 Stopping Colima also stops any other containers using that VM's Docker Engine.
+Before stopping a running VM, including during restart, the CLI checks the saved
+runtime and uses Colima's live status to verify Docker, disabled Kubernetes, and the
+dedicated socket. An Engine outage still allows an explicit stop or restart
+when those checks and the context guards pass. If the live identity differs
+or cannot be confirmed, the CLI leaves the VM running. Inspect
+`colima --profile dockerfiles status --json` and follow the recovery guidance
+below before using native lifecycle commands.
+
 Colima removes the profile's context at shutdown and recreates it on startup.
 If that context is active, select another context yourself before stopping,
 restarting, or removing the VM. Other profiles and Docker Engines have
