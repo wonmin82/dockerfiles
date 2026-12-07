@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!config/sshd.conf
+!packages/common.txt
+!packages/llvm.txt
+!scripts/install-packages.sh
+!scripts/setup.sh
+!scripts/entrypoint.sh
+!scripts/public-key.sh

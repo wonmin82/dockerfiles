@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1
+ARG UBUNTU_VERSION=26.04
+FROM ubuntu:${UBUNTU_VERSION}
+
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+RUN --mount=type=bind,source=scripts/install-packages.sh,target=/tmp/install-packages.sh \
+    bash /tmp/install-packages.sh bootstrap
+RUN --mount=type=bind,source=scripts/install-packages.sh,target=/tmp/install-packages.sh \
+    bash /tmp/install-packages.sh prerequisites
+
+ARG LLVM_VERSION=23
+COPY packages/common.txt packages/llvm.txt /tmp/manifests/
+RUN --mount=type=bind,source=scripts/install-packages.sh,target=/tmp/install-packages.sh \
+    bash /tmp/install-packages.sh development "${LLVM_VERSION}"
+
+COPY scripts/setup.sh /usr/local/lib/dockerfiles/setup.sh
+ARG DEV_UID=1000
+ARG DEV_GID=1000
+RUN bash /usr/local/lib/dockerfiles/setup.sh account "${DEV_UID}" "${DEV_GID}" "${LLVM_VERSION}"
+ENV LANG=en_US.UTF-8 TZ=Asia/Seoul
+
+ARG TARGETARCH
+RUN bash /usr/local/lib/dockerfiles/setup.sh tools "${TARGETARCH}"
+
+ARG DOTFILES_REVISION
+RUN bash /usr/local/lib/dockerfiles/setup.sh dotfiles "${DOTFILES_REVISION:-}"
+
+ARG UBUNTU_VERSION
+LABEL io.github.wonmin82.dockerfiles.managed="true" \
+    io.github.wonmin82.dockerfiles.ubuntu="${UBUNTU_VERSION}" \
+    io.github.wonmin82.dockerfiles.architecture="${TARGETARCH}" \
+    io.github.wonmin82.dockerfiles.uid="${DEV_UID}" \
+    io.github.wonmin82.dockerfiles.gid="${DEV_GID}" \
+    io.github.wonmin82.dockerfiles.dotfiles-revision="${DOTFILES_REVISION}"
+
+COPY config/sshd.conf /etc/ssh/sshd_config
+COPY scripts/public-key.sh /usr/local/lib/dockerfiles/public-key.sh
+COPY scripts/entrypoint.sh /usr/local/sbin/dockerfiles-entrypoint
+WORKDIR /home/developer
+EXPOSE 22/tcp
+# sshd starts as root for host keys and privilege separation. AllowUsers limits logins to developer.
+# hadolint ignore=DL3002
+USER root
+ENTRYPOINT ["/usr/local/sbin/dockerfiles-entrypoint"]
