@@ -197,9 +197,12 @@ For complete removal:
 
 Colima prompts before deletion. Images, containers, volumes, build cache,
 container-local source, settings, and other development data in that VM can be
-lost. Host workspace files survive. The same command can delete a verified
-Docker disk retained by an earlier VM removal. The CLI reports unverifiable disk
-ownership or incomplete deletion as errors.
+lost. Keep host workspaces outside Colima's reserved profile and Lima storage
+directories so deleting a VM leaves them intact. The same command can delete
+a verified Docker disk retained by an earlier VM removal. When no VM exists,
+the CLI refuses to create a VM or delete a retained disk if the profile
+configuration directory contains files. It reports unverifiable disk ownership
+or incomplete deletion as errors.
 
 ## SSH and Git
 

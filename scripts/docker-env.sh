@@ -501,6 +501,18 @@ verify_colima_vm() {
   fi
 }
 
+require_clear_colima_profile() (
+  local directory=$colima_home/$colima_profile
+  [[ ! -e $directory ]] && return 0
+  [[ -d $directory && -r $directory && -x $directory ]] ||
+    die "Cannot inspect the configuration directory for '$colima_profile'."
+  unset GLOBIGNORE
+  shopt -s dotglob nullglob
+  local -a contents=("$directory" "$directory"/*)
+  (("${#contents[@]}" == 1)) ||
+    die "Profile directory '$directory' is not empty and has no VM. Inspect it before continuing."
+)
+
 start_colima() {
   local requested_disk=$disk configured_disk
   local -a command=("${colima[@]}" start --activate=false --ssh-config=false --kubernetes=false)
@@ -513,9 +525,7 @@ start_colima() {
   read_colima_disk
   verify_colima_disk_runtime
   if [[ $vm_state == Absent ]]; then
-    [[ ! -e $colima_home/$colima_profile/colima.yaml && ! -L $colima_home/$colima_profile/colima.yaml &&
-      ! -S $colima_socket ]] ||
-      die "A configuration or socket exists for '$colima_profile' without a VM. Inspect it with Colima first."
+    require_clear_colima_profile
     # A reusable runtime disk is not resized by Colima's first-start path.
     if [[ -n $disk_bytes ]]; then
       ((disk_bytes % gib == 0)) || die 'The retained disk capacity is not a whole number of GiB.'
@@ -610,6 +620,7 @@ remove_colima() {
     return
   fi
   verify_colima_disk_runtime
+  if [[ $vm_state == Absent ]]; then require_clear_colima_profile; fi
   protect_active_colima_context
   previous_disk_bytes=$disk_bytes
   if [[ $delete_data == true ]]; then
