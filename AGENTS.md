@@ -16,9 +16,90 @@
 - Use `./tests/run.sh` when all validators are available. Otherwise run the available static checks individually and use the GitHub-hosted workflow for the full suite. The workflow may prepare tools on its ephemeral runner. Keep the shared script strict, offline, and read-only.
 - Review the full diff for correctness, regressions, credential protection, resource ownership, and data loss before publishing. Fix defects within scope. Report actual checks against the tested revision, including missing tools, latest CI, and runtime/platform limitations.
 
-## Git and documentation
+## Git workflow
 
-- Preserve existing work. Start requested development from the latest `origin/main` on a separate branch. Continue the source branch when updating an existing PR. Default to `codex/` unless a branch is specified. Do not push directly to main or rewrite published history without explicit authorization.
-- Make focused commits. Use English `type(scope): imperative summary` subjects and bodies with Motivation, Changes, and Validation headings. Add Impact and Follow-up when relevant. Stage intended files and review the staged diff. For an authorized PR merge commit, use `merge(scope): summary (#PR_NUMBER)` and the same body structure.
-- Target `main` in PRs unless directed otherwise. Use an English title and Summary, Changes, and Validation sections with relevant compatibility, issue links, evidence, and limitations. Review the latest head and CI, and keep the description current. PR creation does not authorize merging, issue closure, or branch deletion.
-- Write new comments, documentation, commits, and PRs in English. Reply in the user's language. Keep README commands and examples aligned with CLI behavior.
+- Before editing, check the repository root, branch, staged and unstaged changes, untracked files, and worktrees. Preserve existing user work. Fetch and branch from the latest remote target for independent development. Use separate branches for logically independent changes and separate PRs when PR creation is authorized. The default target is `main`. Direct commits or pushes to `main` require explicit authorization.
+- Name new work branches `codex/<issue-number>-<short-description>` when there is a related issue and `codex/<short-description>` otherwise. Use concise, specific English kebab-case with lowercase letters, digits, and hyphens. A commit type, date, and username are optional. Examples include `codex/3-standardize-git-conventions`, `codex/10-improve-container-lifecycle`, and `codex/update-documentation`.
+- Honor explicitly requested branch names and keep the existing branch when updating a PR or resuming work. Apply the naming convention only to new branches and the separation rule only to new work. Plans, explanations, inspection, and read-only reviews do not require new branches.
+- In read-only reviews, inspect the available target and report synchronization needs. Editing product or documentation files, changing an existing worktree, committing, rewriting history, rebasing, pushing, changing PRs, and posting reviews require authorization beyond a review request.
+
+### Rebase and history protection
+
+For authorized PR updates or merge preparation, verify the actual head and target repositories and branches, fetch their refs, and record the reviewed remote head SHA. Before rewriting, confirm that all reviewed remote changes are included or intentionally preserved. A matching lease only verifies the expected remote SHA.
+
+Rebase onto the latest target when synchronization is needed. Skip the rebase if the target is already included, and do not merge the target into the work branch as a substitute. Preserve commit order and messages, check for already integrated commits, omissions, and unintended changes, and reassess validation against the resulting diff. Resolve conflicts within scope and report material decisions that exceed it.
+
+Rewriting published history requires explicit authorization. Use the verified PR head remote and the reviewed pre-rewrite SHA:
+
+```bash
+git push \
+    --force-with-lease="refs/heads/${branch}:${expected_remote_sha}" \
+    "$head_remote" "HEAD:refs/heads/${branch}"
+```
+
+Never use unconditional `--force` or publish an incomplete rebase. If the lease fails, inspect and reconcile remote changes before retrying. Refreshing the SHA alone is insufficient. Do not amend, squash, reorder, or rewrite existing commits outside the authorized scope or retrofit these conventions to past commits.
+
+## Commit messages
+
+Give every newly authored commit, including small fixes and documentation changes, an English subject and structured body. Use `type(scope): imperative summary` or `type: imperative summary`. Include scope when it helps describe the change, including for merge commits. Write a specific single-line subject in the imperative, preferably lowercase after the prefix, without a final period. Aim for 50 display columns and review subjects over 72 for concision. Count the entire subject, including type, scope, punctuation, spaces, and any PR number. Both thresholds are readability guidelines. Keep the meaning intact.
+
+Choose the type by purpose, including for Dockerfile changes:
+
+- `feat` adds functionality, `fix` corrects bugs, `refactor` improves structure without intentional behavior changes, and `perf` improves performance.
+- `docs` changes documentation, `test` adds or changes tests, and `style` changes code formatting only.
+- `build` changes the build system or packaging, `chore` covers maintenance, and `ci` changes continuous integration.
+- `revert` reverses previous changes, and `merge` is reserved for actual merge commits.
+
+```text
+type(scope): imperative summary
+
+## Motivation
+
+- Reason for the change.
+
+## Changes
+
+- Significant changes and their observable effects.
+
+## Validation
+
+- Commands run and results, plus skipped checks and reasons.
+
+## Impact and Follow-up
+
+- Relevant compatibility, migration, operational effects, or remaining work.
+```
+
+The first three sections are required. Include `Impact and Follow-up` when relevant, along with significant dependency version changes. One bullet per section can suffice for a small change. Describe the final staged changes and their effects. Omit filename-only inventories, conversation history, discarded approaches, and unrelated work. For a revert, identify the reverted commit and explain why. Use neutral references such as `Refs #3` unless issue closure is authorized and resolution criteria are met.
+
+Separate the subject from the body and each heading from its content with a blank line. Use one physical line per paragraph or bullet except where structure requires otherwise, such as code blocks or nested lists. Keep URLs, paths, commands, and identifiers intact. Avoid decorative separators and repetition. The body has no fixed column limit.
+
+Keep one logical purpose per commit. Stage only intended files explicitly and review `git diff --cached`. Exclude unrelated changes, secrets, personal paths, user data, and temporary files. Write the message in a UTF-8 temporary text file with real newlines and keep it out of the commit. Use `git commit -F "$commit_message_file"`, then inspect `git log -1 --format=full` to verify the saved subject, body, line breaks, and issue references.
+
+## Pull requests
+
+Use an English title and `Summary`, `Changes`, and `Validation` sections. Review the full target-relative diff and keep the title and body aligned with the overall purpose and effects. Summarize the changes without concatenating commit messages. Include relevant issue references, compatibility details, actual evidence, skipped checks and reasons, and limitations. Check CI for the latest PR head. Closing keywords and associations require authorized closure and a resolved issue.
+
+Merge only on explicit request. Branch deletion and issue closure need separate authorization. Before updating a PR, pushing, submitting an authorized review that could trigger a merge, or merging, check auto-merge, merge queues, automatic branch deletion, issue-closing associations, and closing keywords in the PR description and in existing and proposed commit messages, including merge and squash messages. Treat neutral issue references as informational.
+
+If automation state or effects cannot be verified or would exceed authorization, pause and report the limitation. Proceed only with a verified, authorized alternative. Changes to repository or automation settings require authorization.
+
+Default to a merge commit that preserves individual commits and their messages. Squash merge and GitHub rebase merge each require an explicit request and must be allowed by the repository. Use the ordinary message format for squash merges and preserve individual messages for rebase merges. Rebasing a work branch onto the target is a separate operation from GitHub rebase merge.
+
+For a PR merge commit, use `merge(scope): imperative summary (#PR_NUMBER)` or `merge: imperative summary (#PR_NUMBER)` and the same body structure as an ordinary commit. The PR number is required only for PR merges. Summarize the reviewed integration in a custom message and report only validation and CI observed before the merge. Avoid concatenating individual messages or using GitHub's unchanged default message.
+
+Before merging, verify that the PR is out of draft, includes the latest target as required, can merge without conflicts, and has all required checks and approvals for the latest head. Resolve merge blockers, review the title, body, and diff, and verify authorized automation effects and the merge message. Record the reviewed head and target SHAs and recheck both immediately before merging. If either changes, reassess the diff, synchronization, validation, and approvals.
+
+Pass the custom title and body explicitly and guard the reviewed head. For example, in the verified target repository:
+
+```bash
+gh pr merge "$pr_number" --merge \
+    --match-head-commit "$head_sha" \
+    --subject "$merge_subject" --body-file "$merge_body_file"
+```
+
+`merge_body_file` contains only the body. The head guard does not pin the target SHA. Respect server protections, required checks, and merge queues. If the server prevents the required method or message, use an authorized alternative or report the limitation. After merging, verify the integration, resulting commit SHA or SHAs, messages, merge parents when applicable, target branch CI, and any authorized cleanup effects.
+
+## Documentation
+
+Write new comments and documentation in English. Reply in the user's language. Keep README commands and examples aligned with CLI behavior.
