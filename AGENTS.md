@@ -18,9 +18,9 @@
 
 ## Git workflow
 
-- Before editing, check the repository root, branch, staged and unstaged changes, untracked files, and worktrees. Preserve existing user work. Fetch and branch from the latest remote target for independent development. The default target is `main`. Direct commits or pushes to `main` require explicit authorization.
+- Before editing, check the repository root, branch, staged and unstaged changes, untracked files, and worktrees. Preserve existing user work. Fetch and branch from the latest remote target for independent development. Use separate branches for logically independent changes and separate PRs when PR creation is authorized. The default target is `main`. Direct commits or pushes to `main` require explicit authorization.
 - Name new work branches `codex/<issue-number>-<short-description>` when there is a related issue and `codex/<short-description>` otherwise. Use concise, specific English kebab-case with lowercase letters, digits, and hyphens. A commit type, date, and username are optional. Examples include `codex/3-standardize-git-conventions`, `codex/10-improve-container-lifecycle`, and `codex/update-documentation`.
-- Honor explicitly requested branch names and keep the existing branch when updating a PR or resuming work. Apply the naming convention only to new branches. Plans, explanations, inspection, and read-only reviews do not require new branches.
+- Honor explicitly requested branch names and keep the existing branch when updating a PR or resuming work. Apply the naming convention only to new branches and the separation rule only to new work. Plans, explanations, inspection, and read-only reviews do not require new branches.
 - In read-only reviews, inspect the available target and report synchronization needs. Editing product or documentation files, changing an existing worktree, committing, rewriting history, rebasing, pushing, changing PRs, and posting reviews require authorization beyond a review request.
 
 ### Rebase and history protection
@@ -80,7 +80,9 @@ Keep one logical purpose per commit. Stage only intended files explicitly and re
 
 Use an English title and `Summary`, `Changes`, and `Validation` sections. Review the full target-relative diff and keep the title and body aligned with the overall purpose and effects. Summarize the changes without concatenating commit messages. Include relevant issue references, compatibility details, actual evidence, skipped checks and reasons, and limitations. Check CI for the latest PR head. Closing keywords and associations require authorized closure and a resolved issue.
 
-Merge only on explicit request. Branch deletion and issue closure need separate authorization. Before pushing or updating a PR that could trigger a merge, and before merging, check auto-merge, queue behavior, branch deletion, and issue-closing effects against the approved scope. If those effects are uncertain or outside scope, report the limitation and proceed only with a verified, authorized alternative.
+Merge only on explicit request. Branch deletion and issue closure need separate authorization. Before updating a PR, pushing, submitting an authorized review that could trigger a merge, or merging, check auto-merge, merge queues, automatic branch deletion, issue-closing associations, and closing keywords in the PR description and in existing and proposed commit messages, including merge and squash messages. Treat neutral issue references as informational.
+
+If automation state or effects cannot be verified or would exceed authorization, pause and report the limitation. Proceed only with a verified, authorized alternative. Changes to repository or automation settings require authorization.
 
 Default to a merge commit that preserves individual commits and their messages. Squash merge and GitHub rebase merge each require an explicit request and must be allowed by the repository. Use the ordinary message format for squash merges and preserve individual messages for rebase merges. Rebasing a work branch onto the target is a separate operation from GitHub rebase merge.
 
