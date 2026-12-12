@@ -1,0 +1,27 @@
+# Copy to docker-env.conf and uncomment the settings you want to use.
+# Explicit CLI options override file values, which override project and native defaults.
+# Use plain key=value lines. Relative paths use this file's directory, and ~/ uses HOME.
+
+# Colima resources (the disk value is a minimum in GiB)
+# colima.cpus=8
+# colima.memory=16
+# colima.disk_min=40
+
+# Docker environment selectors
+# docker.context=colima-dockerfiles
+# docker.ubuntu=26.04
+# docker.platform=linux/arm64
+# docker.user=developer
+# docker.uid=1000
+# docker.gid=1000
+
+# Container creation options
+# docker.workspace=~/work/my-project
+# docker.ssh_port=11022
+# docker.ssh_bind=127.0.0.1
+# docker.ssh_public_key=~/.ssh/id_ed25519.pub
+
+# SSH client options
+# docker.identity_file=~/.ssh/id_ed25519
+
+# Agent forwarding requires the explicit --forward-agent option.
