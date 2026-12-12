@@ -50,8 +50,8 @@ On Linux, with Docker already running:
 ./scripts/docker-env.sh docker ssh
 ```
 
-`create` copies one public key. It first uses `--ssh-public-key PATH` if
-specified, otherwise it looks for `~/.ssh/id_ed25519.pub`,
+`create` copies one public key. It uses the path supplied by
+`--ssh-public-key PATH` or `docker.ssh_public_key`. Without either setting it looks for `~/.ssh/id_ed25519.pub`,
 `~/.ssh/id_ecdsa.pub`, and `~/.ssh/id_rsa.pub`, in that order. Supply a
 single OpenSSH public-key record. A present but invalid key is an error. Each
 container generates its host keys on first start and keeps them across restarts.
@@ -72,7 +72,114 @@ container with an explicit `--ssh-port`.
 Use the `colima` target for the VM and the `docker` target for the development
 image and container. When migrating from the previous CLI, add `docker` before
 the command and place `--context` after it. Pass each option at most once.
-Top-level, target, and command `--help` work without Docker or Colima.
+Top-level, target, and command `--help` work without configuration or
+management tools.
+
+### Personal configuration
+
+Copy the commented example and edit the settings you want to keep.
+
+```bash
+cp -n docker-env.conf.example docker-env.conf
+./scripts/docker-env.sh colima config
+./scripts/docker-env.sh docker config
+```
+
+The default file is `docker-env.conf` in the repository that contains the
+script. It is selected from any invocation directory, and an absent default
+file leaves the original defaults in effect. A fully commented copy of the
+example also preserves those defaults. Use `--config PATH` after the command
+to select a single alternate file, such as `ubuntu24.conf` or `amd64.conf`.
+Each file is independent. Use `--no-config` to bypass file access. The two
+options are mutually exclusive and each may appear at most once.
+
+Root-level `.conf` files are ignored by Git. Files in other directories and
+files already tracked by Git need separate protection. The build context
+excludes personal configuration, the tracked example, and host-only CLI
+scripts. Select files you trust and keep credentials out of them. The key
+settings accept paths only. Save edits between invocations to avoid a
+concurrent edit during a read.
+
+Use one plain `key=value` assignment per line. The first `=` separates the
+key and value. Surrounding spaces and tabs are trimmed. Spaces and further
+equals signs inside a value are literal. Blank lines and whole-line comments
+starting with `#`, including indented comments, are accepted. LF, CRLF and
+a final line without a newline are supported. Values must be nonempty.
+The CLI rejects duplicate or unknown keys, invalid values, disallowed control
+bytes and incomplete reads. A selected file must be a readable regular file
+or a symlink to one. Inline `#` characters are literal. Save changes manually
+and remove a line or choose another file to unset a value.
+
+The current working directory is the base for relative CLI file, workspace
+and key paths. In the configuration file, relative paths use the directory
+containing the selected file, including the directory of the symlink if
+selected through one. Leading `~/` uses `HOME`. Write literal paths such as
+`~/work/O'Brien/project`, `~/work/price$100`, or `my project=notes` directly.
+The path grammar rejects shell quoting and escapes, parameter expressions
+such as `$HOME` and `${HOME}`, other users' home expressions such as
+`~otheruser`, and command substitutions such as `$(pwd)` and backticks.
+Workspace paths cannot contain commas, double quotes, or control characters.
+Identity paths also reject OpenSSH `%` tokens and `${...}` expansions.
+
+Explicit CLI options take precedence over file values, even when the CLI
+value equals a built-in default. File values take precedence over project
+and native defaults. The CLI validates the entire file, including keys unused
+by the command and values overridden by CLI options. It checks the final
+Docker hostname before contacting the Engine. Workspace, SSH key, and
+resource checks run only in commands that need them.
+
+| Setting | Accepted value | Default when omitted |
+| --- | --- | --- |
+| `colima.cpus` | Positive vCPU count | Colima's native CPU setting |
+| `colima.memory` | Positive integer GiB | Colima's native memory setting |
+| `colima.disk_min` | Positive minimum data disk GiB | Preserve an existing disk, use 40 GiB for a new disk |
+| `docker.context` | Docker context name | `colima-dockerfiles` on macOS, existing Docker CLI connection on Linux |
+| `docker.ubuntu` | `26.04` or `24.04` | `26.04` |
+| `docker.platform` | `linux/arm64` or `linux/amd64` | Selected Engine's native platform |
+| `docker.user` | Valid development user and group name | `developer` |
+| `docker.uid` | Decimal ID from 1 to 4294967294 | `1000` |
+| `docker.gid` | Decimal ID from 1 to 4294967294 | `1000` |
+| `docker.workspace` | Host directory path | No bind mount |
+| `docker.ssh_port` | TCP port from 1 to 65535 | Derived from Ubuntu and platform |
+| `docker.ssh_bind` | Unbracketed IPv4 or IPv6 address | `127.0.0.1` |
+| `docker.ssh_public_key` | OpenSSH public-key file path | Automatic public-key discovery |
+| `docker.identity_file` | Host SSH identity file path | OpenSSH selection |
+
+The Colima resource limit is 8388607 for each setting. Resource requests
+apply to `colima start`. The workspace, SSH port, bind address and public key
+apply only to `docker create`. The identity path applies only to `docker ssh`.
+`--pull`, `--no-cache`, `--data` and `--forward-agent` are CLI-only options
+for their respective lifecycle commands.
+
+For example, put the following in `ubuntu24.conf`.
+
+```ini
+docker.ubuntu=24.04
+docker.platform=linux/arm64
+docker.user=developer
+```
+
+```bash
+./scripts/docker-env.sh docker config --config ubuntu24.conf
+./scripts/docker-env.sh docker build --config ubuntu24.conf
+./scripts/docker-env.sh docker create --config ubuntu24.conf
+./scripts/docker-env.sh docker start --config ubuntu24.conf
+./scripts/docker-env.sh docker ssh --config ubuntu24.conf
+```
+
+Multiple files can select different Docker environments on the same Engine
+and share the one reserved Colima profile. Changing any selector chooses
+an environment. For example, changing `--user` alone keeps the resolved UID
+and GID and selects the corresponding image and container.
+
+Use `config` to see resolved values, their sources, and expected names and
+ports where determinable. Both config commands work on macOS and Linux
+without Docker, Colima, Lima or jq. Engine-native architecture and the names
+and port that depend on it remain unresolved until the Engine is queried.
+Use `status` to see configuration alongside actual resources. If a file is
+invalid, correct the reported entry or use `--no-config` to recover access.
+With `--no-config`, supply explicit Docker selectors to reach an environment
+that differs from the defaults.
 
 ### Docker commands
 
@@ -85,7 +192,8 @@ Top-level, target, and command `--help` work without Docker or Colima.
 | `restart` | Restart the container, or start it if stopped | |
 | `ssh` | SSH to the published address of the running container | `--identity-file PATH`, `--forward-agent` |
 | `shell` | Open a developer Zsh login shell via Docker exec | |
-| `status` | Show the image and container state, including a tag/image mismatch | |
+| `config` | Show resolved settings and expected targets offline | Creation options and `--identity-file PATH` |
+| `status` | Show settings and actual image, container, workspace and SSH port state | |
 | `remove` | Delete the stopped managed container and its writable layer | |
 | `remove-image` | Remove the managed image tag after checking for container references | |
 | `help` | Print help without Docker | |
@@ -93,16 +201,17 @@ Top-level, target, and command `--help` work without Docker or Colima.
 Put `--context NAME` after any Docker command. On macOS the default is
 `colima-dockerfiles`, and an unavailable default Engine produces an error with
 the Colima start command. On Linux the CLI uses the existing Docker connection
-settings. An explicit context takes precedence on either OS, including over
-`DOCKER_HOST` and `DOCKER_CONTEXT`. The CLI uses the selected Engine's bundled
-builder in the requested build process.
+settings. A context from the selected file takes precedence over the OS
+default. `--context` overrides both. When the CLI or file selects a context,
+it takes precedence over `DOCKER_HOST` and `DOCKER_CONTEXT`. Builds use
+the selected Engine's bundled builder.
 
 ```bash
 ./scripts/docker-env.sh docker build --context colima
 ./scripts/docker-env.sh docker status --context desktop-linux
 ```
 
-Pass these selectors after every command for the same environment.
+Keep the same resolved selectors across commands for an environment.
 
 | Option | Values |
 | --- | --- |
@@ -130,25 +239,23 @@ GID `1000`. The default home and working directory are `/home/developer`.
 Set `--user` to choose the account and group together. Its home and working
 directory become `/home/USERNAME`. The account uses a Zsh login shell and
 passwordless sudo inside the container. The build determines the account.
-Pass the same `--user`, `--uid`, and `--gid` options on subsequent commands.
+Use the same resolved user, UID and GID on subsequent commands.
 
 ```bash
-./scripts/docker-env.sh docker build --user wonmin82
-./scripts/docker-env.sh docker create --user wonmin82 --ssh-port 11023
-./scripts/docker-env.sh docker start --user wonmin82
-./scripts/docker-env.sh docker ssh --user wonmin82 --forward-agent
-./scripts/docker-env.sh docker shell --user wonmin82
+./scripts/docker-env.sh docker build --user developer
+./scripts/docker-env.sh docker create --user developer --ssh-port 11023
+./scripts/docker-env.sh docker start --user developer
+./scripts/docker-env.sh docker ssh --user developer --forward-agent
+./scripts/docker-env.sh docker shell --user developer
 ```
 
-The CLI uses the defaults unless you pass different values. To request the
-host login name explicitly, run `./scripts/docker-env.sh docker build --user "$(id -un)"`.
 The name must match `^[a-z_][a-z0-9_-]{0,31}$` and avoid reserved Ubuntu system
 account and group names. The image build checks the actual account, group,
 UID, GID, and home directory for conflicts. It can safely reuse the recognized
-Ubuntu base account at UID 1000, including when you request `--user ubuntu`.
+Ubuntu base account at UID 1000.
 An existing group name must match the requested GID and qualify for reuse.
 If GID 1000 belongs to a retained Ubuntu account, use an available GID for a
-different UID, such as `--user wonmin82 --uid 501 --gid 1001` when those IDs
+different UID, such as `--user developer --uid 501 --gid 1001` when those IDs
 are available.
 
 For Ubuntu 26.04 ARM64, use `docker-ubuntu:SUFFIX` for the image and
@@ -158,9 +265,8 @@ For Ubuntu 26.04 ARM64, use `docker-ubuntu:SUFFIX` for the image and
 | --- | --- | --- |
 | `developer` | `1000:1000` | `26.04-arm64` |
 | `developer` | `501:1000` | `26.04-arm64-u501-g1000` |
-| `wonmin82` | `1000:1000` | `26.04-arm64-user-wonmin82-u1000-g1000` |
-| `wonmin82` | `501:1000` | `26.04-arm64-user-wonmin82-u501-g1000` |
 
+A custom account adds `-user-USERNAME-uUID-gGID` to the suffix.
 The complete hostname must fit the Linux 64-byte limit. Shorten the username
 or use shorter IDs if a combination exceeds it. SSH ports keep their existing
 Ubuntu and architecture defaults. For environments of the same Ubuntu release
@@ -179,16 +285,18 @@ The CLI surfaces Engine connection and permission errors.
 | --- | --- | --- |
 | `start` | Create the reserved VM or start the existing one | `--disk SIZE`, `--cpus COUNT`, `--memory SIZE` |
 | `stop` | Stop the VM and its Docker Engine | |
-| `restart` | Restart the existing VM with its saved resources | |
-| `status` | Show the profile, VM state, runtime, architecture, resources, context, runtime disk, and Engine connectivity when running | |
+| `restart` | Restart the existing VM using Colima's native saved settings | |
+| `config` | Show resolved start requests offline | `--disk SIZE`, `--cpus COUNT`, `--memory SIZE` |
+| `status` | Show start requests, VM allocation, disk capacity, runtime identity and Engine connectivity | |
 | `remove` | Remove the stopped VM through Colima's interactive delete | `--data` |
 | `help` | Show Colima help | |
 
 The project reserves the `dockerfiles` profile and its `colima-dockerfiles`
-Docker context. New VMs use the Docker runtime, the native architecture, Colima's
-CPU, memory and VM type defaults, and a 40 GiB Docker data disk. Colima sizes
-the separate VM system disk using its own default. Start options accept positive
-integers, with memory and disk sizes in GiB. Kubernetes and context activation
+Docker context. New VMs use the Docker runtime, the native architecture and
+Colima's VM type default. CPU and memory use Colima's defaults when omitted.
+A new data disk uses `--disk`, then `colima.disk_min`, then 40 GiB.
+Colima sizes the separate VM system disk using its own default. Start options
+accept positive integers, with memory and disk sizes in GiB. Kubernetes and context activation
 are disabled. New VMs use Colima's built-in defaults in place of any shared
 profile template. VM starts leave the user's SSH config and active Docker context
 alone. The CLI operates on the reserved profile in Colima's configuration home,
@@ -199,18 +307,45 @@ elsewhere because the VM and the Docker socket could belong to different setups.
 ./scripts/docker-env.sh colima start --cpus 8 --memory 16 --disk 80
 ```
 
-Starting a stopped existing VM uses its saved settings for omitted options.
-Starting a running VM without resource options leaves the VM running in place.
-Every successful start or restart verifies that the reserved profile is running
-with Docker and Kubernetes disabled, the dedicated context points to its socket,
-and the Docker Engine responds. If the Engine is unavailable, inspect
-`./scripts/docker-env.sh colima status` before deciding whether to restart.
-Stop the VM before changing resources. For an existing separate data disk, capacity
-can only grow. The CLI checks Lima's actual capacity and confirms that the new
-capacity was applied. Existing VMs with the older combined system and Docker
-disk layout do not support disk resizing through this CLI. A VM recreated from
-a retained disk uses that disk's current capacity. Start it before requesting an
-expansion, then stop it and specify the new capacity.
+A running VM that satisfies the requested resources can stay running.
+`start` leaves the VM unchanged and reports an error when an observed resource
+fails a requirement or the CLI cannot verify it. Stop explicitly and
+run `start` to apply changes. A stopped VM gets requested CPU and memory as
+explicit native arguments, even if they match its last allocation. Unset
+resources use native behavior. `restart` uses Colima's saved settings and
+ignores the project's resource requests. Resource CLI flags are limited to
+`start` and `config`.
+
+`colima.disk_min` preserves a larger existing disk. `--disk` overrides the
+minimum and requests an exact size. Existing disks can grow only, through
+Colima's supported expansion path on a stopped VM. The CLI checks the actual
+Lima runtime disk separately from the recorded Colima disk setting. A legacy
+combined disk cannot satisfy a separate disk request. Remove that request
+or use `--no-config` if it came from a file.
+
+A retained disk must be reused at its current capacity first. For example,
+to apply `colima.disk_min=80` to a retained 40 GiB disk, use the same
+configuration selection throughout:
+
+```bash
+./scripts/docker-env.sh colima start --disk 40
+./scripts/docker-env.sh colima stop
+./scripts/docker-env.sh colima start
+```
+
+Before starting, the CLI checks that it can preserve the disk. After starting,
+it verifies the original resource requests, preservation of the disk, the
+Docker runtime with Kubernetes disabled, the dedicated socket, and Engine
+reachability. On failure, inspect `colima status` for the known state.
+The VM may still be running. Status shows VM-defined CPU and memory allocation,
+the recorded disk setting when identifiable, and the actual capacity of the
+separate runtime disk. The result next to each observation is `matched` for
+an exact match, `satisfied` for a met disk minimum, `pending` for an unmet
+request, `not requested` for an unset resource, or `unknown` when there is
+insufficient information to compare. A retained disk's capacity can be
+compared while it is detached. Lima disk attachment, live runtime identity,
+and Engine connectivity are reported separately. Differences from the
+configuration do not by themselves cause a status error.
 
 For daily use on macOS, start the VM and container deliberately and connect.
 
@@ -323,9 +458,12 @@ env -u COLIMA_PROFILE -u COLIMA_SAVE_CONFIG -u DOCKER_CONTEXT -u DOCKER_HOST \
 
 ## SSH and Git
 
-The container publishes only SSH, using `127.0.0.1` by default. Docker
-initializes it with `--init` and `unless-stopped`. The server allows public-key
-login only for the account configured at build time. Creation copies the
+The container publishes only SSH, using `127.0.0.1` by default. Before
+creation with a non-loopback address, the CLI warns that the displayed bind
+address and port may be accessible from other hosts. SSH uses the actual
+published mapping of the running container. Docker initializes it with
+`--init` and `unless-stopped`. The server allows public-key login for the
+account configured at build time. Creation copies the
 login key to `/etc/ssh/authorized_keys/USERNAME`. SSH and `shell` verify the
 account and start at its home directory. SCP and SFTP use the same SSH port
 and host-key checks.
@@ -348,9 +486,10 @@ multiplexing, and retains standard known-hosts verification.
 
 Agent forwarding is off by default. Pass `--forward-agent` to expose an
 already running host agent to that SSH session. Enable it only for a container
-you trust. `--identity-file PATH` controls authentication from the host
-and enables `IdentitiesOnly`. The CLI copies only the login key's public
-record at creation. Use a forwarded agent for Git SSH authentication and
+you trust. `--identity-file PATH` or `docker.identity_file` controls
+authentication from the host and enables `IdentitiesOnly`. The identity
+file stays on the host. The CLI copies only the login key's public record
+at creation. Use a forwarded agent for Git SSH authentication and
 configure your commit name, email, and signing preferences separately inside
 the container.
 
@@ -404,14 +543,20 @@ docker --context colima-dockerfiles cp docker-ubuntu-26.04-arm64:/home/developer
 ```
 
 Record or export container-installed packages and runtimes separately as needed.
-`remove` reports the actual workspace mount before deleting the stopped
-container. Container-local data, including installed packages and runtimes, is
-deleted. Files in the mounted host workspace survive. Changing bind mounts,
-SSH keys, ports, accounts, or image revisions requires recreation. To move
-to a different username, back up the old home, build and create the new
-environment with its selectors, and restore the files needed under the new
-account. Use the account's sudo access inside the container to set ownership
-on restored files when needed.
+Before deleting a container or image, the CLI shows the verified target,
+Docker connection, selector sources, and data effects. Check `docker status`
+with the same configuration selection and CLI overrides first. `remove`
+also shows the actual workspace bind. Container-local data, including
+installed packages and runtimes, is deleted. Files in the mounted host
+workspace survive. `remove-image` verifies the tag and checks container
+references before removal.
+
+Changing creation settings leaves existing mounts, login keys and port
+bindings in place. To apply them, back up and recreate the selected
+container. To move to a different account, back up the old home, build and
+create an environment with the new selectors, and restore the files needed
+under the new account. Use the account's sudo access inside the container
+to set ownership on restored files when needed.
 
 For resources from older builds that lack the user label, verify the old
 image tag and container ID with Docker on the same Engine. Back up the data
@@ -473,7 +618,8 @@ backing up or pushing your work, replace the container to use the new image:
 ./scripts/docker-env.sh docker start
 ```
 
-Repeat any original workspace, key, or SSH port options at recreation.
+Select the original configuration or repeat the workspace, key and SSH port
+options at recreation.
 Inspect disk usage and old image IDs with `docker system df` and
 `docker image ls -a` on the same Engine. Use the CLI to remove an unused
 managed tag. Review older untagged images separately before any manual removal.
@@ -514,5 +660,7 @@ Do not install, upgrade, or remove software, change host configuration, or
 use a Colima VM operation, Docker build, image pull, or container run as a
 verification workaround.
 Run available static checks locally and use CI for the full suite. Static
-checks do not exercise Colima VM lifecycle or resource changes, Docker image
-builds, dotfiles installers, or SSH sessions.
+checks do not execute the configuration parser or config commands, exercise
+Colima VM lifecycle or resource changes, build Docker images, run dotfiles
+installers, or open SSH sessions. Platform and runtime behavior require their
+own verification.

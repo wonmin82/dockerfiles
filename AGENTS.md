@@ -4,6 +4,7 @@
 
 - Maintain one Dockerfile for supported Ubuntu releases and architectures and one Bash management CLI. Keep host scripts portable to macOS Bash 3.2 and independent of the working directory.
 - Use `docker-env.sh <target> <command> [options]` with independent Colima and Docker lifecycles. Manage only the reserved `dockerfiles` Colima profile on macOS, only on an explicit user command. Default to its `colima-dockerfiles` Docker context on macOS and keep the existing Docker CLI connection on Linux. Honor explicit Docker contexts and protect other profiles, Engines, and the active context.
+- Treat personal configuration files as data. Validate the entire selected file before resource operations, give explicit CLI options precedence, and preserve existing lifecycle, data, and credential protections.
 - Bootstrap aptitude with apt-get. Use aptitude with recommends, a separate download-only phase, a separate install phase, and layer-local cleanup. Preserve unminimize, documentation, Boost, GNU Fortran, and the full official stable LLVM package set. Use Ubuntu's Git. Do not add PPAs or project-defined retries.
 - Resolve the latest dotfiles main revision per build, install that exact revision, and keep expensive system layers cacheable across dotfiles updates. Leave optional runtime and plugin management to their respective tools.
 - Use public-key SSH with per-container host keys and explicit agent forwarding. Never copy credentials or mount agent sockets. Keep workspaces opt-in and operate only on verified managed Docker resources in the selected Engine.

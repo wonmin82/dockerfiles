@@ -3,7 +3,7 @@ set -euo pipefail
 export LC_ALL=C
 
 cd -- "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-scripts=(scripts/docker-env.sh scripts/entrypoint.sh scripts/install-packages.sh
+scripts=(scripts/docker-env.sh scripts/docker-env-config.sh scripts/entrypoint.sh scripts/install-packages.sh
   scripts/public-key.sh scripts/setup.sh tests/run.sh)
 
 missing=0
@@ -15,7 +15,7 @@ for tool in bash shellcheck shfmt hadolint actionlint awk; do
 done
 ((missing == 0)) || exit 1
 
-for file in .dockerignore .gitignore .github/workflows/ci.yml AGENTS.md README.md Dockerfile \
+for file in .dockerignore .gitignore .github/workflows/ci.yml AGENTS.md README.md Dockerfile docker-env.conf.example \
   config/sshd.conf packages/common.txt packages/llvm.txt "${scripts[@]}"; do
   if [[ ! -f $file ]]; then
     printf 'Required repository file is missing: %s\n' "$file" >&2
