@@ -336,9 +336,13 @@ Docker runtime with Kubernetes disabled, the dedicated socket, and Engine
 reachability. On failure, inspect `colima status` for the known state.
 The VM may still be running. Status shows VM-defined CPU and memory allocation,
 the recorded disk setting when identifiable, and the actual capacity of the
-separate runtime disk. It reports runtime identity and Engine connectivity
-separately. Differences from the configuration do not by themselves cause a
-status error.
+separate runtime disk. The result next to each observation is `matched` for
+an exact match, `satisfied` for a met disk minimum, `pending` for an unmet
+request, `not requested` for an unset resource, or `unknown` when there is
+insufficient information to compare. A retained disk's capacity can be
+compared while it is detached. Lima disk attachment, live runtime identity,
+and Engine connectivity are reported separately. Differences from the
+configuration do not by themselves cause a status error.
 
 For daily use on macOS, start the VM and container deliberately and connect.
 

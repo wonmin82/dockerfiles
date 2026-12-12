@@ -718,22 +718,47 @@ check_detached_profile() (
   colima_recovery "Profile files remain at $colima_profile_dir without a VM. Review the saved configuration before a native resume or deletion."
 )
 
+colima_vm_resource_results() {
+  jq -rs --arg cpu "$cpus" --arg memory "$memory" --argjson gib "$gib" '
+    def result($request; $observed; $unit):
+      if $request == "" then "not requested"
+      elif ($observed | type) != "number" or $observed <= 0 then "unknown"
+      elif $observed == (($request | tonumber) * $unit) then "matched"
+      else "pending"
+      end;
+    (.[0] // {}) | [result($cpu; .cpus; 1), result($memory; .memory; $gib)] | @tsv
+  ' <<<"$vm_record"
+}
+
 colima_vm_requirements_met() {
   [[ -n $cpus || -n $memory ]] || return 0
-  jq -e --arg cpu "$cpus" --arg memory "$memory" --argjson gib "$gib" '
-    ($cpu == "" or .cpus == ($cpu | tonumber)) and
-    ($memory == "" or .memory == (($memory | tonumber) * $gib))
-  ' <<<"$vm_record" >/dev/null
+  local results cpu_result memory_result
+  results=$(colima_vm_resource_results) || return 1
+  IFS=$'\t' read -r cpu_result memory_result <<<"$results"
+  [[ ($cpu_result == matched || $cpu_result == 'not requested') &&
+    ($memory_result == matched || $memory_result == 'not requested') ]]
+}
+
+colima_disk_capacity_result() {
+  if [[ -z $disk && -z $disk_min ]]; then
+    printf 'not requested\n'
+  elif [[ ! $disk_bytes =~ ^[0-9]+$ ]]; then
+    printf 'unknown\n'
+  elif [[ -n $disk ]] && ((disk_bytes == disk * gib)); then
+    printf 'matched\n'
+  elif [[ -z $disk ]] && ((disk_bytes >= disk_min * gib)); then
+    printf 'satisfied\n'
+  else
+    printf 'pending\n'
+  fi
 }
 
 colima_disk_requirement_met() {
   [[ -n $disk || -n $disk_min ]] || return 0
-  [[ $disk_bytes =~ ^[0-9]+$ && $disk_attachment == "$colima_context" ]] || return 1
-  if [[ -n $disk ]]; then
-    ((disk_bytes == disk * gib))
-  else
-    ((disk_bytes >= disk_min * gib))
-  fi
+  [[ $disk_attachment == "$colima_context" ]] || return 1
+  local result
+  result=$(colima_disk_capacity_result) || return 1
+  [[ $result == matched || $result == satisfied ]]
 }
 
 colima_runtime_disk_id() {
@@ -848,8 +873,11 @@ stop_colima() {
 
 show_colima() {
   local records lima_record root_disk='' stored_disk='unknown'
+  local results cpu_result memory_result disk_result
   show_colima_config
   printf 'VM state: %s\n' "$vm_state"
+  results=$(colima_vm_resource_results) || colima_recovery 'Cannot interpret the VM allocation.'
+  IFS=$'\t' read -r cpu_result memory_result <<<"$results"
   if [[ -n $vm_record ]]; then
     # Colima list falls back to the Lima root disk when its saved size is
     # unavailable. An equal result is ambiguous; report that size as unknown.
@@ -862,12 +890,13 @@ show_colima() {
         .disk | if type == "number" and . > 0 and . != $root then "\(. / $gib) GiB" else "unknown" end
       ' <<<"$vm_record")
     fi
-    jq -r --argjson gib "$gib" '
+    jq -r --argjson gib "$gib" --arg cpu_result "$cpu_result" --arg memory_result "$memory_result" '
       def capacity: if type == "number" and . > 0 then "\(. / $gib) GiB" else "unknown" end;
-      "Recorded runtime: \(.runtime // "unknown")\nArchitecture: \(.arch // "unknown")\nVM-defined vCPUs: \(.cpus | if type == "number" and . > 0 then . else "unknown" end)\nVM-defined memory: \(.memory | capacity)"
+      "Recorded runtime: \(.runtime // "unknown")\nArchitecture: \(.arch // "unknown")\nVM-defined vCPUs: \(.cpus | if type == "number" and . > 0 then . else "unknown" end) [\($cpu_result)]\nVM-defined memory: \(.memory | capacity) [\($memory_result)]"
     ' <<<"$vm_record"
   else
-    printf 'Recorded runtime: unknown\nArchitecture: unknown\nVM-defined vCPUs: unknown\nVM-defined memory: unknown\n'
+    printf 'Recorded runtime: unknown\nArchitecture: unknown\n'
+    printf 'VM-defined vCPUs: unknown [%s]\nVM-defined memory: unknown [%s]\n' "$cpu_result" "$memory_result"
   fi
   printf 'Colima recorded disk setting: %s\n' "$stored_disk"
   if [[ $vm_state == Absent && -e $colima_profile_dir ]]; then
@@ -888,11 +917,13 @@ show_colima() {
     printf 'Live runtime identity: unavailable\nDocker Engine: unchecked\n'
   fi
   read_colima_disk
+  disk_result=$(colima_disk_capacity_result)
   if [[ -n $disk_bytes ]]; then
-    jq -n --argjson bytes "$disk_bytes" --argjson gib "$gib" -r \
-      '"Separate runtime disk: \($bytes / $gib) GiB (\($bytes) bytes)"'
+    jq -n --argjson bytes "$disk_bytes" --argjson gib "$gib" --arg result "$disk_result" -r \
+      '"Separate runtime disk: \($bytes / $gib) GiB (\($bytes) bytes) [\($result)]"'
+    printf 'Lima disk attachment: %s\n' "${disk_attachment:-not attached}"
   else
-    printf 'Separate runtime disk: absent\n'
+    printf 'Separate runtime disk: absent [%s]\n' "$disk_result"
   fi
   if [[ $vm_state == Absent ]]; then verify_colima_disk_runtime; fi
 }

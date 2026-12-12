@@ -230,8 +230,8 @@ show_colima_config() {
   show_config_file
   printf 'Profile: %s [fixed]\nDocker context: %s [fixed]\n' "$colima_profile" "$colima_context"
   printf 'Required runtime: Docker with Kubernetes disabled [fixed]\n'
-  show_setting colima.cpus --cpus 'Start CPU request' "${cpus:-native default}" native
-  local memory_display='native default'
+  show_setting colima.cpus --cpus 'Start CPU request' "${cpus:-existing/native default}" native
+  local memory_display='existing/native default'
   if [[ -n $memory ]]; then memory_display="$memory GiB"; fi
   show_setting colima.memory --memory 'Start memory request' "$memory_display" native
   if [[ -n $disk ]]; then
