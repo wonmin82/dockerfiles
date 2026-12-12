@@ -113,10 +113,13 @@ and remove a line or choose another file to unset a value.
 The current working directory is the base for relative CLI file, workspace
 and key paths. In the configuration file, relative paths use the directory
 containing the selected file, including the directory of the symlink if
-selected through one. Leading `~/` uses `HOME`. Use paths without shell
-quotes, escapes, `$HOME`, `${HOME}`, `~otheruser` or command substitutions.
-Identity paths also need to avoid OpenSSH token and environment expansion
-syntax. Workspace paths must be suitable for Docker's bind-mount syntax.
+selected through one. Leading `~/` uses `HOME`. Write literal paths such as
+`~/work/O'Brien/project`, `~/work/price$100`, or `my project=notes` directly.
+The path grammar rejects shell quoting and escapes, parameter expressions
+such as `$HOME` and `${HOME}`, other users' home expressions such as
+`~otheruser`, and command substitutions such as `$(pwd)` and backticks.
+Workspace paths cannot contain commas, double quotes, or control characters.
+Identity paths also reject OpenSSH `%` tokens and `${...}` expansions.
 
 Explicit CLI options take precedence over file values, even when the CLI
 value equals a built-in default. File values take precedence over project

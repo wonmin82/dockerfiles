@@ -61,9 +61,13 @@ validate_cli_setting() {
 
 config_path() {
   local path=$1 base=$2
+  local shell_parameter='[$]([-a-zA-Z_?!#*@$]|[0-9]([^0-9]|$))'
+  local single_quoting="(^|[/[:blank:]])'|'[^'/]*'($|[/[:blank:]])"
   case $path in
-    *[[:cntrl:]]* | *'$'* | *'`'* | *'"'* | *"'"* | *\\*) return 1 ;;
+    *[[:cntrl:]]* | *'`'* | *'"'* | *\\* | *\$\(* | *\$\{* | *\$\[* | *\$\'*) return 1 ;;
   esac
+  # Preserve embedded apostrophes and literal prices such as price$100.
+  [[ ! $path =~ $shell_parameter && ! $path =~ $single_quoting ]] || return 1
   case $path in
     /*) ;;
     \~/*)
@@ -169,7 +173,8 @@ load_environment_config() {
           config_error "$key: unsupported path syntax"
         case $key in
           docker.workspace)
-            [[ $path != *,* ]] || config_error "$key: workspace paths cannot contain commas"
+            [[ $path != *,* && $path != *'"'* ]] ||
+              config_error "$key: workspace paths cannot contain commas or double quotes"
             ;;
           docker.identity_file)
             valid_ssh_identity_path "$path" ||
