@@ -16,7 +16,7 @@ done
 ((missing == 0)) || exit 1
 
 for file in .dockerignore .gitignore .github/workflows/ci.yml AGENTS.md README.md Dockerfile docker-env.conf.example \
-  config/sshd.conf packages/common.txt packages/llvm.txt "${scripts[@]}"; do
+  config/sshd.conf packages/common.txt packages/llvm.txt packages/mise.toml "${scripts[@]}"; do
   if [[ ! -f $file ]]; then
     printf 'Required repository file is missing: %s\n' "$file" >&2
     exit 1

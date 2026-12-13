@@ -3,6 +3,7 @@
 !config/sshd.conf
 !packages/common.txt
 !packages/llvm.txt
+!packages/mise.toml
 !scripts/install-packages.sh
 !scripts/setup.sh
 !scripts/entrypoint.sh
