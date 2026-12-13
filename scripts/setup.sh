@@ -231,22 +231,33 @@ run_in_development_home() (
 )
 
 verify_mise_settings() {
-  local username=$1 home=$2 pair key expected actual
-  for pair in auto_install=false python.compile=false python.github_attestations=true \
-    node.compile=false node.verify=true node.gpg_verify=true go.skip_checksum=false; do
-    key=${pair%=*}
-    expected=${pair#*=}
-    actual=$(run_in_development_home "$username" "$home" mise settings get "$key") ||
-      die "mise for $username: could not read effective setting $key."
-    [[ $actual == "$expected" ]] ||
-      die "mise for $username: effective $key is '$actual', expected '$expected'."
-  done
-  key=idiomatic_version_file_enable_tools
-  actual=$(run_in_development_home "$username" "$home" mise settings get "$key") ||
-    die "mise for $username: could not read effective setting $key."
-  # The native query renders this string set as a TOML array of quoted tool names.
-  jq -es 'length == 1 and (.[0] | type == "array" and sort == ["go", "node", "python", "rust"])' \
-    <<<"$actual" >/dev/null || die "mise for $username: unexpected effective $key: $actual"
+  local username=$1 home=$2 settings
+  settings=$(run_in_development_home "$username" "$home" mise settings ls --all --json-extended) ||
+    die "mise for $username: could not read settings JSON."
+  # mise lists file settings over the effective rows. Require the trusted global
+  # source for each policy in the isolated environment.
+  jq -es --arg config "$home/.config/mise/config.toml" '
+    def check($path; $expected):
+      ($path | join(".")) as $key
+      | (try getpath($path) catch null) as $entry
+      | if ($entry | type) != "object" or $entry.source != $config then
+          error($key + " must come from " + $config)
+        else
+          ($entry.value | if type == "array" then sort else . end) as $actual
+          | if $actual == $expected then .
+            else error("\($key): expected \($expected | tojson), got \($actual | tojson)") end
+        end;
+    if length == 1 and (.[0] | type == "object") then .[0]
+    else error("expected one settings object") end
+    | check(["auto_install"]; false)
+    | check(["idiomatic_version_file_enable_tools"]; ["go", "node", "python", "rust"])
+    | check(["python", "compile"]; false)
+    | check(["python", "github_attestations"]; true)
+    | check(["node", "compile"]; false)
+    | check(["node", "verify"]; true)
+    | check(["node", "gpg_verify"]; true)
+    | check(["go", "skip_checksum"]; false)
+  ' <<<"$settings" >/dev/null || die "mise for $username: settings JSON or policy validation failed."
   printf 'setup: verified effective mise settings for %s\n' "$username" >&2
 }
 
@@ -262,8 +273,110 @@ mise_config_state() {
   printf '%s\n' "$identity $checksum"
 }
 
+owned_sdk_path() {
+  local home=$1 owner=$2 path=$3 resolved owners
+  [[ $path == "$home"/* ]] || die "SDK path is outside $home: $path"
+  resolved=$(realpath -e -- "$path") || die "Could not resolve SDK path $path."
+  [[ $resolved == "$home"/* ]] || die "SDK path resolves outside $home: $path"
+  owners=$(stat -c '%u:%g' -- "$path" "$resolved") || die "Could not stat SDK path $path."
+  [[ $owners == "$owner"$'\n'"$owner" ]] || die "Unexpected ownership for SDK path $path."
+  printf '%s\n' "$resolved"
+}
+
+verify_sdk_executable() {
+  local username=$1 home=$2 owner=$3 sdk=$4 path=$5 resolved
+  resolved=$(owned_sdk_path "$home" "$owner" "$path") || die "Could not verify SDK executable $path."
+  [[ $resolved == "$sdk"/* && -f $resolved ]] ||
+    die "mise for $username: $path is not a file in SDK $sdk."
+  run_in_development_home "$username" "$home" test -x "$path" ||
+    die "mise for $username: $path is not executable."
+}
+
+verify_rust_toolchain() {
+  local username=$1 home=$2 owner=$3 version=$4 rustup=$5 active toolchain host components component command path
+  local -a rustup_command=(env MISE_AUTO_INSTALL=false mise exec -- /usr/bin/env RUSTUP_AUTO_INSTALL=0 "$rustup")
+  active=$(run_in_development_home "$username" "$home" "${rustup_command[@]}" show active-toolchain) ||
+    die "mise for $username: Rustup could not determine the active toolchain."
+  read -r toolchain _ <<<"$active" || die "mise for $username: invalid active Rust toolchain."
+  [[ $toolchain == "$version"-* ]] ||
+    die "mise for $username: expected active Rust $version, got $toolchain."
+  host=${toolchain#"$version"-}
+  [[ $host =~ ^[a-z0-9_]+(-[a-z0-9_]+)+$ ]] ||
+    die "mise for $username: invalid host target in Rust toolchain $toolchain."
+  components=$(run_in_development_home "$username" "$home" "${rustup_command[@]}" \
+    component list --installed --toolchain "$toolchain") ||
+    die "mise for $username: could not list installed components for $toolchain."
+  # Rustup can print bare names or append the host triple.
+  components=$(awk -v host="$host" '
+    { sub("-" host "$", ""); if ($0 == "llvm-tools-preview") $0 = "llvm-tools"; print }
+  ' <<<"$components") || die "mise for $username: could not read components for $toolchain."
+  for component in rustc cargo rust-std rust-docs rustfmt clippy rust-analyzer rust-src llvm-tools; do
+    [[ $'\n'"$components"$'\n' == *$'\n'"$component"$'\n'* ]] ||
+      die "mise for $username: $toolchain is missing Rust component $component."
+  done
+  for command in rustc cargo rustdoc; do
+    path=$(run_in_development_home "$username" "$home" env RUSTUP_AUTO_INSTALL=0 "$rustup" \
+      which --toolchain "$toolchain" "$command") ||
+      die "mise for $username: $toolchain could not locate $command."
+    verify_sdk_executable "$username" "$home" "$owner" "$home/.rustup" "$path"
+  done
+}
+
+verify_mise_sdk_contents() {
+  local username=$1 home=$2 owner=$3 tool=$4 version=$5 sdk=$6 command path
+  local -a commands
+  case $tool in
+    python) commands=(python python3 pip) ;;
+    rust) commands=(rustc cargo rustup) ;;
+    go) commands=(go gofmt) ;;
+    node) commands=(node npm npx) ;;
+    *) die "Unknown SDK: $tool" ;;
+  esac
+  for command in "${commands[@]}"; do
+    path=$(run_in_development_home "$username" "$home" mise which "$command") ||
+      die "mise for $username: $tool@$version could not locate $command."
+    verify_sdk_executable "$username" "$home" "$owner" "$sdk" "$path"
+    case $command in
+      python)
+        run_in_development_home "$username" "$home" "$path" -I -B -c '
+import pip
+import sys
+import sysconfig
+import venv
+from pathlib import Path
+
+header = (Path(sysconfig.get_path("include")) / "Python.h").resolve()
+if not header.is_file() or not header.is_relative_to(sys.argv[1]):
+    raise SystemExit(f"Missing Python.h in the selected mise SDK: {header}")
+' "$sdk" || die "mise for $username: Python $version requires pip, venv and development headers."
+        ;;
+      rustup) verify_rust_toolchain "$username" "$home" "$owner" "$version" "$path" ;;
+    esac
+  done
+}
+
+verify_mise_go_environment() {
+  local username=$1 home=$2 owner=$3 sdk=$4 environment goroot gobin expected_gobin
+  environment=$(run_in_development_home "$username" "$home" env MISE_AUTO_INSTALL=false mise exec -- \
+    /usr/bin/printenv GOROOT GOBIN GOTOOLCHAIN) ||
+    die "mise for $username: could not read GOROOT, GOBIN and GOTOOLCHAIN."
+  { IFS= read -r goroot && IFS= read -r gobin; } <<<"$environment" ||
+    die "mise for $username: invalid Go SDK paths."
+  [[ $environment == "$goroot"$'\n'"$gobin"$'\n'local ]] ||
+    die "mise for $username: expected Go SDK paths and GOTOOLCHAIN=local."
+  goroot=$(owned_sdk_path "$home" "$owner" "$goroot") || die "mise for $username: invalid GOROOT."
+  gobin=$(owned_sdk_path "$home" "$owner" "$gobin") || die "mise for $username: invalid GOBIN."
+  # mise also supports older Go installs with the archive's go/ directory intact.
+  expected_gobin=$(realpath -e -- "$sdk/bin") || die "mise for $username: missing Go SDK bin directory."
+  [[ -d $goroot && ($goroot == "$sdk" || $goroot == "$sdk/go") ]] ||
+    die "mise for $username: GOROOT does not select Go SDK $sdk."
+  [[ -d $gobin && $gobin == "$expected_gobin" && $gobin == "$sdk"/* ]] ||
+    die "mise for $username: GOBIN does not select the bin directory of Go SDK $sdk."
+}
+
 verify_mise_runtimes() {
-  local username=$1 home=$2 installed tool selector record version path resolved owner owners environment
+  local username=$1 home=$2 check_contents=${3:-false}
+  local installed tool selector record version path resolved owner owners go_sdk
   installed=$(run_in_development_home "$username" "$home" mise ls --installed --current --json) ||
     die "mise for $username: could not list installed SDKs."
   owner=$(stat -c '%u:%g' -- "$home") || die "Could not stat home $home."
@@ -279,24 +392,20 @@ verify_mise_runtimes() {
         then [.version, .install_path] | @tsv else error("expected an active stable SDK") end
     ' <<<"$installed") || die "mise for $username: could not verify installed $tool@$selector."
     IFS=$'\t' read -r version path <<<"$record" || die "mise for $username: invalid $tool SDK record."
-    [[ $path == "$home"/.local/share/mise/installs/"$tool"/* ]] ||
-      die "mise for $username: unexpected $tool installation path: $path"
-    resolved=$(realpath -e -- "$path") || die "mise for $username: missing $tool installation at $path."
-    owners=$(stat -c '%u:%g' -- "$path" "$resolved") || die "Could not stat $tool SDK $path."
-    [[ $resolved == "$home"/* && -d $resolved && $owners == "$owner"$'\n'"$owner" ]] ||
-      die "mise for $username: unexpected $tool installation path or ownership: $path"
+    resolved=$(owned_sdk_path "$home" "$owner" "$path") ||
+      die "mise for $username: invalid installation path for $tool@$version."
+    [[ -d $resolved ]] || die "mise for $username: $tool installation is not a directory: $path"
+    if [[ $tool == go ]]; then go_sdk=$resolved; fi
+    if [[ $check_contents == true ]]; then
+      verify_mise_sdk_contents "$username" "$home" "$owner" "$tool" "$version" "$resolved"
+    fi
     printf 'setup: mise for %s: installed %s@%s (%s)\n' "$username" "$tool" "$version" "$selector" >&2
   done
   owners=$(stat -c '%u:%g' -- "$home/.cargo" "$home/.rustup") || die "Could not stat Cargo and Rustup homes."
   [[ -d $home/.cargo && -d $home/.rustup && ! -L $home/.cargo && ! -L $home/.rustup &&
     $owners == "$owner"$'\n'"$owner" ]] ||
     die "mise for $username: unexpected native Cargo or Rustup state."
-  environment=$(run_in_development_home "$username" "$home" mise env --json) ||
-    die "mise for $username: could not read the SDK environment."
-  jq -e --arg go_root "$home/.local/share/mise/installs/go/" '
-    .GOTOOLCHAIN == "local" and (.GOROOT | type == "string" and startswith($go_root))
-    and .GOBIN == (.GOROOT + "/bin")
-  ' <<<"$environment" >/dev/null || die "mise for $username: unexpected Go SDK environment."
+  verify_mise_go_environment "$username" "$home" "$owner" "$go_sdk"
 }
 
 setup_runtimes() {
@@ -310,7 +419,7 @@ setup_runtimes() {
     die "mise for $username: could not install the SDK manifest."
   verify_mise_settings "$username" "$home"
   run_in_development_home "$username" "$home" mise install >&2 || die "mise for $username: SDK installation failed."
-  verify_mise_runtimes "$username" "$home"
+  verify_mise_runtimes "$username" "$home" true
 
   # Preserve mise's native cache and state. The completed Rustup bootstrap script is transient.
   run_in_development_home "$username" "$home" rm -f -- "$home/.cache/mise/rust/rustup-init" ||

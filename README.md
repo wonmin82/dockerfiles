@@ -599,9 +599,10 @@ The image installs [the SDK manifest](packages/mise.toml) as
 and 26.04 on AMD64 and ARM64 use the same selectors. Resolved versions can
 vary with build time and platform artifact availability.
 
-The SDK layer uses mise's native release eligibility rules. Its default
-24-hour minimum release age can delay selection of a newly published SDK
-when the backend knows its release date. [mise minimum release age](https://mise.jdx.dev/security.html#minimum-release-age)
+The SDK layer selects the newest version eligible under mise's native
+Stable/LTS and release-age rules. The current mise default can defer
+selection of releases with known publication dates for 24 hours.
+[mise minimum release age](https://mise.jdx.dev/security.html#minimum-release-age)
 
 | SDK | Selector and included tools |
 | --- | --- |
@@ -693,9 +694,11 @@ with the selected account's UID, GID, and home. The checkout stays at
 `/opt/dotfiles`. Run `install-plugins && exec zsh` to initialize Antidote plugins.
 The dotfiles SHA does not pin those plugin revisions. The standard build
 can reuse earlier CLI and SDK layers when the dotfiles revision changes.
-The build checks the provisioned mise config before and after dotfiles
-installation and fails if its path, contents, ownership, or effective policy
-changes.
+The SDK layer checks the effective mise policy, user-owned installation paths,
+and required SDK executables, Python modules and headers, and Rust components.
+The build compares the config's identity, path, contents, ownership and
+permissions before and after dotfiles installation. It then rechecks the
+mise policy and active SDKs.
 
 Latest releases are resolved when the corresponding installation layers run.
 An ordinary build may reuse versions already in the Docker cache. Use
