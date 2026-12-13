@@ -114,7 +114,7 @@ fetch_asset() {
 }
 
 resolve_release_asset() {
-  local tool=$1 arch=$2 asset_arch=$3 repo tag_prefix=v metadata tag name url
+  local tool=$1 arch=$2 asset_arch=$3 metadata=$4 repo tag_prefix=v tag name url
   case $tool in
     mise) repo=jdx/mise ;;
     uv) repo=astral-sh/uv tag_prefix='' ;;
@@ -122,15 +122,15 @@ resolve_release_asset() {
     *) die "Unknown release tool: $tool" ;;
   esac
 
-  metadata=$(curl --disable --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
-    --header 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repo/releases/latest") ||
+  curl --disable --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
+    --header 'Accept: application/vnd.github+json' --output "$metadata" "https://api.github.com/repos/$repo/releases/latest" ||
     die "$tool ($arch): latest release API request failed."
   tag=$(jq -ers --arg prefix "$tag_prefix" '
     if length == 1 and (.[0] | type == "object") then .[0]
     else error("expected one release object") end
     | if (.tag_name | type == "string" and test("\\A" + $prefix + "[0-9]+\\.[0-9]+\\.[0-9]+\\z"))
          then .tag_name else error("invalid stable release tag") end
-  ' <<<"$metadata") || die "$tool ($arch): release JSON or tag validation failed."
+  ' "$metadata") || die "$tool ($arch): release JSON or tag validation failed."
 
   case $tool in
     mise) name=mise-$tag-linux-$asset_arch ;;
@@ -147,13 +147,13 @@ resolve_release_asset() {
         and (.digest | type == "string" and test("\\Asha256:[0-9a-fA-F]{64}\\z"))
       then [$tag, $name, .browser_download_url, (.digest | ltrimstr("sha256:") | ascii_downcase)] | @tsv
       else error("invalid asset state, URL or SHA-256 digest") end
-  ' <<<"$metadata" || die "$tool ($arch, $tag): $name failed asset metadata validation."
+  ' "$metadata" || die "$tool ($arch, $tag): $name failed asset metadata validation."
 }
 
 install_release_tool() {
   local tool=$1 arch=$2 asset_arch=$3 temp=$4 release tag name url digest context archive command version
   local -a commands
-  release=$(resolve_release_asset "$tool" "$arch" "$asset_arch") ||
+  release=$(resolve_release_asset "$tool" "$arch" "$asset_arch" "$temp/release.json") ||
     die "$tool ($arch): latest release resolution failed."
   IFS=$'\t' read -r tag name url digest <<<"$release" ||
     die "$tool ($arch): could not read the validated release."
