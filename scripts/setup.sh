@@ -222,12 +222,21 @@ development_home() {
   printf '%s\n' "$home"
 }
 
+read_ca_environment() {
+  # Read root-installed KEY=value lines as data, without shell evaluation.
+  if [[ -e /etc/dockerfiles/custom-ca.env ]]; then
+    mapfile -t ca_environment </etc/dockerfiles/custom-ca.env || die 'Cannot read the custom CA settings.'
+  fi
+}
+
 run_in_development_home() (
   local username=$1 home=$2
   shift 2
   cd -- "$home" || die "Could not enter development home $home."
+  local -a ca_environment=()
+  read_ca_environment
   runuser -u "$username" -- env -i "HOME=$home" "USER=$username" "LOGNAME=$username" \
-    "LANG=$LANG" 'PATH=/usr/local/bin:/usr/bin:/bin' "$@"
+    "LANG=$LANG" 'PATH=/usr/local/bin:/usr/bin:/bin' "${ca_environment[@]}" "$@"
 )
 
 verify_mise_settings() {
@@ -440,7 +449,9 @@ setup_dotfiles() {
   [[ $actual == "$revision" ]] || die "Expected dotfiles $revision, received $actual."
 
   before=$(mise_config_state "$home") || die "Dotfiles $revision: could not check the provisioned mise config."
-  local -a environment=(env -i "PATH=$PATH" "LANG=$LANG")
+  local -a ca_environment=()
+  read_ca_environment
+  local -a environment=(env -i "PATH=$PATH" "LANG=$LANG" "${ca_environment[@]}")
   "${environment[@]}" HOME=/root USER=root LOGNAME=root \
     bash ./install-ubuntu-config.sh --system --force </dev/null
   local -a as_user=(runuser -u "$username" -- "${environment[@]}"
@@ -460,6 +471,12 @@ setup_ssh() {
   validate_username "$username"
   validate_ids "$uid" "$gid"
   printf '\nAllowUsers %s\n' "$username" >>/etc/ssh/sshd_config
+  local -a ca_environment=()
+  read_ca_environment
+  if ((${#ca_environment[@]})); then
+    # Extend the existing directive so its locale and PATH reach every SSH session.
+    sed -i "/^SetEnv /s|$| ${ca_environment[*]}|" /etc/ssh/sshd_config
+  fi
   sed -i -e "s/@DEV_USER@/$username/" -e "s/@DEV_UID@/$uid/" -e "s/@DEV_GID@/$gid/" \
     /usr/local/sbin/dockerfiles-entrypoint
 }

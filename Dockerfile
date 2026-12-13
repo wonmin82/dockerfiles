@@ -12,6 +12,12 @@ RUN --mount=type=bind,source=scripts/install-packages.sh,target=/tmp/install-pac
 RUN --mount=type=bind,source=scripts/install-packages.sh,target=/tmp/install-packages.sh \
     bash /tmp/install-packages.sh prerequisites
 
+ARG CUSTOM_CA_SHA256=none
+RUN --mount=type=secret,id=custom_ca,target=/run/secrets/custom_ca \
+    --mount=type=bind,source=scripts/install-ca.sh,target=/tmp/install-ca.sh \
+    --mount=type=bind,source=scripts/validate-ca.sh,target=/tmp/validate-ca.sh \
+    bash /tmp/install-ca.sh "${CUSTOM_CA_SHA256}"
+
 ARG LLVM_VERSION=23
 COPY packages/common.txt packages/llvm.txt /tmp/manifests/
 RUN --mount=type=bind,source=scripts/install-packages.sh,target=/tmp/install-packages.sh \
@@ -40,7 +46,8 @@ LABEL io.github.wonmin82.dockerfiles.managed="true" \
     io.github.wonmin82.dockerfiles.user="${DEV_USER}" \
     io.github.wonmin82.dockerfiles.uid="${DEV_UID}" \
     io.github.wonmin82.dockerfiles.gid="${DEV_GID}" \
-    io.github.wonmin82.dockerfiles.dotfiles-revision="${DOTFILES_REVISION}"
+    io.github.wonmin82.dockerfiles.dotfiles-revision="${DOTFILES_REVISION}" \
+    io.github.wonmin82.dockerfiles.ca-sha256="${CUSTOM_CA_SHA256}"
 
 COPY config/sshd.conf /etc/ssh/sshd_config
 COPY scripts/public-key.sh /usr/local/lib/dockerfiles/public-key.sh

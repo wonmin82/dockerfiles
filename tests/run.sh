@@ -3,8 +3,8 @@ set -euo pipefail
 export LC_ALL=C
 
 cd -- "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-scripts=(scripts/docker-env.sh scripts/docker-env-config.sh scripts/entrypoint.sh scripts/install-packages.sh
-  scripts/public-key.sh scripts/setup.sh tests/run.sh)
+scripts=(scripts/docker-env.sh scripts/docker-env-config.sh scripts/entrypoint.sh scripts/install-ca.sh
+  scripts/install-packages.sh scripts/public-key.sh scripts/setup.sh scripts/validate-ca.sh tests/run.sh)
 
 missing=0
 for tool in bash shellcheck shfmt hadolint actionlint awk; do

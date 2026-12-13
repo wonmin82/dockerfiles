@@ -136,6 +136,15 @@ HELP
 HELP
       ;;
   esac
+  case ${1:-} in
+    build | config)
+      cat <<'HELP'
+
+  --ca-cert PATH       Select a custom PEM CA certificate or bundle
+  --no-ca-cert         Ignore the configured custom CA for this request
+HELP
+      ;;
+  esac
   if [[ ${1:-} == ssh ]]; then
     cat <<'HELP'
   --forward-agent       Forward the local SSH agent (default: off)
@@ -272,7 +281,49 @@ require_running() {
     die "Account '$username' in $container_name does not match the selected environment."
 }
 
-build_image() (
+prepare_ca_build() {
+  local tool
+  if [[ ! -e $ca_cert && ! -L $ca_cert ]]; then
+    die 'The selected CA file is missing or cannot be accessed.'
+  fi
+  [[ -f $ca_cert ]] || die 'The selected CA file must be a regular file or a symlink to one.'
+  [[ -r $ca_cert ]] || die 'The selected CA file is unreadable.'
+  for tool in openssl mktemp cat tr wc awk date cmp rm; do
+    command -v "$tool" >/dev/null || die "Custom CA validation requires $tool on the host."
+  done
+
+  # Use a fixed absolute template so the secret source is a single CSV field
+  # even when the user's CA path or TMPDIR contains commas, quotes or spaces.
+  trap 'if [[ -n $ca_temp ]]; then rm -rf -- "$ca_temp" || die "Cannot remove the private CA snapshot."; fi' EXIT
+  trap 'interrupt_ca_build 130' INT
+  trap 'interrupt_ca_build 143' TERM
+  ca_temp=$(
+    umask 077
+    mktemp -d /tmp/dockerfiles-ca.XXXXXXXXXX
+  ) || die 'Cannot create a private CA snapshot directory.'
+  ca_snapshot=$ca_temp/bundle.pem
+  if ! (
+    umask 077
+    cat <"$ca_cert" >"$ca_snapshot"
+  ) 2>/dev/null; then
+    die 'Cannot copy the selected CA file to a private snapshot.'
+  fi
+  [[ -s $ca_snapshot ]] || die 'The selected CA file is empty.'
+  # shellcheck source=scripts/validate-ca.sh
+  source "$repo_dir/scripts/validate-ca.sh"
+  validate_ca_bundle "$ca_snapshot" "$ca_temp"
+  ca_digest=$(ca_sha256 "$ca_snapshot") || die 'Cannot calculate the CA snapshot SHA-256.'
+}
+
+interrupt_ca_build() {
+  if [[ -n $ca_build_pid ]]; then
+    kill -TERM "$ca_build_pid" 2>/dev/null || true
+    wait "$ca_build_pid" || true
+  fi
+  exit "$1"
+}
+
+build_image() {
   get_image
   local remote=https://github.com/wonmin82/dotfiles.git line revision
   local ref=$'\trefs/heads/main'
@@ -285,10 +336,23 @@ build_image() (
   # docker build normally selects the Engine's bundled builder. Drop the environment override.
   unset BUILDX_BUILDER
   export DOCKER_BUILDKIT=1
-  "${build[@]}" --platform "$platform" --tag "$image_tag" \
-    --build-arg "UBUNTU_VERSION=$ubuntu" --build-arg "DEV_USER=$username" --build-arg "DEV_UID=$uid" \
-    --build-arg "DEV_GID=$gid" --build-arg "DOTFILES_REVISION=$revision" "$repo_dir"
-)
+  if [[ -n $ca_snapshot ]]; then
+    build+=(--secret "id=custom_ca,src=$ca_snapshot" --build-arg "CUSTOM_CA_SHA256=$ca_digest")
+  fi
+  build+=(--platform "$platform" --tag "$image_tag"
+    --build-arg "UBUNTU_VERSION=$ubuntu" --build-arg "DEV_USER=$username" --build-arg "DEV_UID=$uid"
+    --build-arg "DEV_GID=$gid" --build-arg "DOTFILES_REVISION=$revision" "$repo_dir")
+  if [[ -n $ca_snapshot ]]; then
+    # A trapped signal interrupts Bash's wait, allowing it to stop the build
+    # and remove the snapshot even when the signal was sent only to this CLI.
+    "${build[@]}" &
+    ca_build_pid=$!
+    wait "$ca_build_pid"
+    ca_build_pid=
+  else
+    "${build[@]}"
+  fi
+}
 
 physical_directory() {
   # Preserve trailing newlines so the caller can reject them instead of mounting a different path.
@@ -446,15 +510,38 @@ container_workspace_mount() {
     "$container_id"
 }
 
+show_ca_metadata() {
+  local record value
+  # JSON-quote values to keep newlines and other malformed values out of status.
+  # A missing map entry and a deliberately empty label are distinct.
+  record=$("${docker[@]}" "$1" inspect --format \
+    "{{range \$key, \$value := .Config.Labels}}{{if eq \$key \"$label.ca-sha256\"}}{{json \$value}}{{end}}{{end}}" "$2")
+  case $record in
+    '') value='unknown (legacy metadata)' ;;
+    '"none"') value='no custom CA selected' ;;
+    *)
+      local digest_pattern='^"([0-9a-f]{64})"$' LC_ALL=C
+      if [[ $record =~ $digest_pattern ]]; then
+        value="custom CA configured (SHA-256 ${BASH_REMATCH[1]})"
+      else
+        value='invalid metadata'
+      fi
+      ;;
+  esac
+  printf '  Custom CA at build time: %s\n' "$value"
+}
+
 show_status() {
   get_image
   get_container
   show_docker_config
   show_docker_connection
   printf 'Image %s: %s\n' "$image_tag" "${image_id:-absent}"
+  if [[ -n $image_id ]]; then show_ca_metadata image "$image_id"; fi
   printf 'Container %s: %s\n' "$container_name" "${container_state:-absent}"
   if [[ -n $container_id ]]; then
     local mount ports
+    show_ca_metadata container "$container_id"
     mount=$(container_workspace_mount)
     ports=$("${docker[@]}" container inspect \
       --format '  Created SSH bindings: {{json (index .HostConfig.PortBindings "22/tcp")}}
@@ -1093,7 +1180,7 @@ colima_main() (
   esac
 )
 
-docker_main() (
+docker_main() {
   local operation=$1
   shift
   local username=developer dev_home identity_suffix='' option seen_options=' '
@@ -1109,6 +1196,7 @@ docker_main() (
   identity=
   agent=-a
   local context='' pull=false no_cache=false
+  local ca_cert=''
   local -a docker=(docker) build
   while (($#)); do
     option=$1
@@ -1163,6 +1251,17 @@ docker_main() (
         esac
         shift
         ;;
+      --ca-cert | --no-ca-cert)
+        [[ $operation == build || $operation == config ]] || die "$option is valid only for build or config."
+        if [[ $option == --ca-cert ]]; then
+          need_value "$@"
+          ca_cert=$2
+          if [[ $ca_cert != /* ]]; then ca_cert=${PWD%/}/$ca_cert; fi
+          [[ $ca_cert != *[[:cntrl:]]* ]] || die 'The CA path cannot contain control characters.'
+          shift
+        fi
+        shift
+        ;;
       --config)
         need_value "$@"
         config_path_arg=$2
@@ -1176,6 +1275,9 @@ docker_main() (
     esac
   done
 
+  if [[ $seen_options == *' --ca-cert '* && $seen_options == *' --no-ca-cert '* ]]; then
+    die '--ca-cert and --no-ca-cert cannot be used together.'
+  fi
   load_environment_config
   resolve_docker_config
   if [[ -n $identity ]]; then
@@ -1205,6 +1307,9 @@ docker_main() (
     show_docker_config
     return
   fi
+
+  ca_temp='' ca_snapshot='' ca_digest='' ca_build_pid=''
+  if [[ $operation == build && -n $ca_cert ]]; then prepare_ca_build; fi
 
   command -v docker >/dev/null || die 'Docker CLI is required.'
   if [[ -n $context ]]; then
@@ -1277,13 +1382,19 @@ docker_main() (
       if [[ -t 0 && -t 1 ]]; then
         exec_command+=(-t)
       fi
-      exec "${exec_command[@]}" "$container_id" /bin/zsh -l
+      exec "${exec_command[@]}" "$container_id" /bin/bash -c '
+        ca_environment=()
+        if [[ -e /etc/dockerfiles/custom-ca.env ]]; then
+          mapfile -t ca_environment </etc/dockerfiles/custom-ca.env || exit 1
+        fi
+        exec /usr/bin/env "${ca_environment[@]}" /bin/zsh -l
+      '
       ;;
     status) show_status ;;
     remove) remove_container ;;
     remove-image) remove_image ;;
   esac
-)
+}
 
 colima_connection_error() {
   printf "docker-env: Cannot connect to Docker context '%s'.\n\n" "$colima_context" >&2

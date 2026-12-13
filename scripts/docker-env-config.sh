@@ -5,7 +5,7 @@
 
 config_keys=(colima.cpus colima.memory colima.disk_min docker.context docker.ubuntu docker.platform
   docker.user docker.uid docker.gid docker.workspace docker.ssh_port docker.ssh_bind
-  docker.ssh_public_key docker.identity_file)
+  docker.ssh_public_key docker.identity_file docker.ca_cert)
 
 config_error() {
   local location
@@ -168,7 +168,7 @@ load_environment_config() {
     [[ -n $value ]] || config_error "$key: empty value"
 
     case $key in
-      docker.workspace | docker.ssh_public_key | docker.identity_file)
+      docker.workspace | docker.ssh_public_key | docker.identity_file | docker.ca_cert)
         path=$(config_path "$value" "${config_file%/*}") ||
           config_error "$key: unsupported path syntax"
         case $key in
@@ -277,6 +277,13 @@ show_docker_config() {
   show_setting docker.ssh_bind --ssh-bind 'Create SSH bind' "$ssh_bind" default
   show_setting docker.ssh_public_key --ssh-public-key 'Create SSH public key' "$public_key_display" native
   show_setting docker.identity_file --identity-file 'SSH identity file' "$identity_display" native
+  if [[ $seen_options == *' --no-ca-cert '* ]]; then
+    printf 'Custom CA request: none [CLI]\n'
+  else
+    local ca_display=none
+    if [[ -n $ca_cert ]]; then printf -v ca_display '%q' "$ca_cert"; fi
+    show_setting docker.ca_cert --ca-cert 'Custom CA request' "$ca_display" default
+  fi
   printf 'SSH agent forwarding: explicit --forward-agent only\n'
 }
 
@@ -313,4 +320,8 @@ resolve_docker_config() {
   public_key=$resolved_setting
   resolve_setting docker.identity_file --identity-file "$identity"
   identity=$resolved_setting
+  if [[ $seen_options != *' --no-ca-cert '* ]]; then
+    resolve_setting docker.ca_cert --ca-cert "$ca_cert"
+    ca_cert=$resolved_setting
+  fi
 }
