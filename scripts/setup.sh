@@ -105,53 +105,222 @@ setup_account() {
 }
 
 fetch_asset() {
-  local url=$1 digest=$2 output=$3
-  curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
-    --output "$output" "$url"
-  printf '%s  %s\n' "$digest" "$output" | sha256sum --check
+  local url=$1 digest=$2 output=$3 release=$4
+  curl --disable --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
+    --output "$output" "$url" || die "$release: asset download failed."
+  printf '%s  %s\n' "$digest" "$output" | sha256sum --check --status ||
+    die "$release: SHA-256 verification failed."
+  printf 'setup: %s: SHA-256 %s verified\n' "$release" "$digest" >&2
 }
 
-setup_tools() {
-  local temp mise_arch target mise_sha uv_sha atuin_sha
-  local mise_version=2026.12.5 uv_version=0.13.13 atuin_version=18.26.0
-  local releases=https://github.com
-  # SHA-256 digests from the official GitHub Release asset metadata for these tags.
-  case $1 in
+resolve_release_asset() {
+  local tool=$1 arch=$2 asset_arch=$3 repo tag_prefix=v metadata tag name url
+  case $tool in
+    mise) repo=jdx/mise ;;
+    uv) repo=astral-sh/uv tag_prefix='' ;;
+    atuin) repo=atuinsh/atuin ;;
+    *) die "Unknown release tool: $tool" ;;
+  esac
+
+  metadata=$(curl --disable --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
+    --header 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repo/releases/latest") ||
+    die "$tool ($arch): latest release API request failed."
+  tag=$(jq -ers --arg prefix "$tag_prefix" '
+    if length == 1 and (.[0] | type == "object") then .[0]
+    else error("expected one release object") end
+    | if (.tag_name | type == "string" and test("\\A" + $prefix + "[0-9]+\\.[0-9]+\\.[0-9]+\\z"))
+         then .tag_name else error("invalid stable release tag") end
+  ' <<<"$metadata") || die "$tool ($arch): release JSON or tag validation failed."
+
+  case $tool in
+    mise) name=mise-$tag-linux-$asset_arch ;;
+    *) name=$tool-$asset_arch.tar.gz ;;
+  esac
+  url=https://github.com/$repo/releases/download/$tag/$name
+  jq -er --arg name "$name" --arg url "$url" --arg tag "$tag" '
+    if (.draft == false and .prerelease == false) then .assets
+    else error("expected a published stable release with boolean release flags") end
+    | if type == "array" and all(.[]; type == "object" and (.name | type == "string"))
+      then map(select(.name == $name)) else error("invalid assets array") end
+    | if length == 1 then .[0] else error("expected exactly one matching asset") end
+    | if .state == "uploaded" and .browser_download_url == $url
+        and (.digest | type == "string" and test("\\Asha256:[0-9a-fA-F]{64}\\z"))
+      then [$tag, $name, .browser_download_url, (.digest | ltrimstr("sha256:") | ascii_downcase)] | @tsv
+      else error("invalid asset state, URL or SHA-256 digest") end
+  ' <<<"$metadata" || die "$tool ($arch, $tag): $name failed asset metadata validation."
+}
+
+install_release_tool() {
+  local tool=$1 arch=$2 asset_arch=$3 temp=$4 release tag name url digest context archive command version
+  local -a commands
+  release=$(resolve_release_asset "$tool" "$arch" "$asset_arch") ||
+    die "$tool ($arch): latest release resolution failed."
+  IFS=$'\t' read -r tag name url digest <<<"$release" ||
+    die "$tool ($arch): could not read the validated release."
+  context="$tool ($arch, $tag), $name"
+  printf 'setup: %s: selected\n' "$context" >&2
+  archive=$temp/$name
+  if [[ $tool == mise ]]; then archive=$temp/mise; fi
+  fetch_asset "$url" "$digest" "$archive" "$context" || die "$context: fetch failed."
+
+  case $tool in
+    mise) commands=(mise) ;;
+    uv)
+      tar -xzf "$archive" -C "$temp" --strip-components=1 "uv-$asset_arch/uv" "uv-$asset_arch/uvx" ||
+        die "$context: archive extraction failed."
+      commands=(uv uvx)
+      ;;
+    atuin)
+      tar -xzf "$archive" -C "$temp" --strip-components=1 "atuin-$asset_arch/atuin" ||
+        die "$context: archive extraction failed."
+      commands=(atuin)
+      ;;
+    *) die "Unknown release tool: $tool" ;;
+  esac
+  for command in "${commands[@]}"; do
+    # The standalone mise download has no archive mode bits to preserve.
+    [[ -f $temp/$command && ! -L $temp/$command && -s $temp/$command && ($tool == mise || -x $temp/$command) ]] ||
+      die "$context: invalid executable $command."
+  done
+  for command in "${commands[@]}"; do
+    install -m 0755 -- "$temp/$command" /usr/local/bin/ || die "$context: $command installation failed."
+    version=$("/usr/local/bin/$command" --version) || die "$context: $command version check failed."
+    printf 'setup: %s: installed %s\n' "$context" "$version" >&2
+  done
+}
+
+setup_tools() (
+  local arch=$1 temp mise_arch target
+  case $arch in
     amd64)
       mise_arch=x64
       target=x86_64-unknown-linux-gnu
-      mise_sha=144e9d71401f86e975375a1b466e8ee419f2e0c3f7a5d5d217e436545e1cc624
-      uv_sha=f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9
-      atuin_sha=46c3881c3ed7e1d9e4172c0b291a51a15b8286747550602ad76195d4223a1508
       ;;
     arm64)
       mise_arch=arm64
       target=aarch64-unknown-linux-gnu
-      mise_sha=6a229559d0f862ab0d336bea6878fe969b4833c3ee334506fb1c9b20c65365c6
-      uv_sha=0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e
-      atuin_sha=f357ccfa8990c7049f937c9f4fdf0b644720980c25145aeea07354c3102e2461
       ;;
-    *) die "Unsupported release asset architecture: $1" ;;
+    *) die "Unsupported release asset architecture: $arch" ;;
   esac
-  temp=$(mktemp -d)
+  temp=$(mktemp -d) || die "CLI tools ($arch): could not create a temporary directory."
+  trap 'rm -rf -- "$temp" || die "Could not remove release temporary files: $temp"' EXIT
+  install_release_tool mise "$arch" "$mise_arch" "$temp"
+  install_release_tool uv "$arch" "$target" "$temp"
+  install_release_tool atuin "$arch" "$target" "$temp"
+)
 
-  fetch_asset "$releases/jdx/mise/releases/download/v$mise_version/mise-v$mise_version-linux-$mise_arch" \
-    "$mise_sha" "$temp/mise"
-  fetch_asset "$releases/astral-sh/uv/releases/download/$uv_version/uv-$target.tar.gz" \
-    "$uv_sha" "$temp/uv.tar.gz"
-  fetch_asset "$releases/atuinsh/atuin/releases/download/v$atuin_version/atuin-$target.tar.gz" \
-    "$atuin_sha" "$temp/atuin.tar.gz"
+development_home() {
+  local username=$1 account name uid gid home owner
+  validate_username "$username"
+  account=$(getent passwd "$username") || die "Could not look up development account $username."
+  IFS=: read -r name _ uid gid _ home _ <<<"$account" || die "Invalid passwd record for $username."
+  validate_ids "$uid" "$gid"
+  [[ $name == "$username" && $home == "/home/$username" && -d $home && ! -L $home ]] ||
+    die "Unexpected passwd home for $username: $home"
+  owner=$(stat -c '%u:%g' -- "$home") || die "Could not stat home $home."
+  [[ $owner == "$uid:$gid" ]] || die "Unexpected ownership for home $home."
+  printf '%s\n' "$home"
+}
 
-  tar -xzf "$temp/uv.tar.gz" -C "$temp" --strip-components=1 "uv-$target/uv" "uv-$target/uvx"
-  tar -xzf "$temp/atuin.tar.gz" -C "$temp" --strip-components=1 "atuin-$target/atuin"
-  install -m 0755 "$temp/mise" "$temp/uv" "$temp/uvx" "$temp/atuin" /usr/local/bin/
-  rm -rf -- "$temp"
+run_in_development_home() (
+  local username=$1 home=$2
+  shift 2
+  cd -- "$home" || die "Could not enter development home $home."
+  runuser -u "$username" -- env -i "HOME=$home" "USER=$username" "LOGNAME=$username" \
+    "LANG=$LANG" 'PATH=/usr/local/bin:/usr/bin:/bin' "$@"
+)
+
+verify_mise_settings() {
+  local username=$1 home=$2 pair key expected actual
+  for pair in auto_install=false python.compile=false python.github_attestations=true \
+    node.compile=false node.verify=true node.gpg_verify=true go.skip_checksum=false; do
+    key=${pair%=*}
+    expected=${pair#*=}
+    actual=$(run_in_development_home "$username" "$home" mise settings get "$key") ||
+      die "mise for $username: could not read effective setting $key."
+    [[ $actual == "$expected" ]] ||
+      die "mise for $username: effective $key is '$actual', expected '$expected'."
+  done
+  key=idiomatic_version_file_enable_tools
+  actual=$(run_in_development_home "$username" "$home" mise settings get "$key") ||
+    die "mise for $username: could not read effective setting $key."
+  # The native query renders this string set as a TOML array of quoted tool names.
+  jq -es 'length == 1 and (.[0] | type == "array" and sort == ["go", "node", "python", "rust"])' \
+    <<<"$actual" >/dev/null || die "mise for $username: unexpected effective $key: $actual"
+  printf 'setup: verified effective mise settings for %s\n' "$username" >&2
+}
+
+mise_config_state() {
+  local home=$1 config=$1/.config/mise/config.toml resolved owner identity checksum
+  [[ -f $config && ! -L $config ]] || die "Expected a regular mise config at $config."
+  resolved=$(realpath -e -- "$config") || die "Could not resolve mise config $config."
+  [[ $resolved == "$config" ]] || die "Unexpected symlink in mise config path $config."
+  owner=$(stat -c '%u:%g' -- "$home") || die "Could not stat home $home."
+  identity=$(stat -c '%u:%g %d:%i %a' -- "$config") || die "Could not stat mise config $config."
+  [[ ${identity%% *} == "$owner" ]] || die "Unexpected ownership for $config."
+  checksum=$(sha256sum -- "$config") || die "Could not checksum mise config $config."
+  printf '%s\n' "$identity $checksum"
+}
+
+verify_mise_runtimes() {
+  local username=$1 home=$2 installed tool selector record version path resolved owner owners environment
+  installed=$(run_in_development_home "$username" "$home" mise ls --installed --current --json) ||
+    die "mise for $username: could not list installed SDKs."
+  owner=$(stat -c '%u:%g' -- "$home") || die "Could not stat home $home."
+  for tool in python rust go node; do
+    selector=latest
+    if [[ $tool == node ]]; then selector=lts; fi
+    record=$(jq -er --arg tool "$tool" --arg selector "$selector" --arg config "$home/.config/mise/config.toml" '
+      .[$tool] | if type == "array" and length == 1 then .[0] else error("expected one SDK") end
+      | if .active == true and .installed == true and .requested_version == $selector
+          and .source.path == $config
+          and (.version | type == "string" and test("\\A[0-9]+\\.[0-9]+\\.[0-9]+\\z"))
+          and (.install_path | type == "string")
+        then [.version, .install_path] | @tsv else error("expected an active stable SDK") end
+    ' <<<"$installed") || die "mise for $username: could not verify installed $tool@$selector."
+    IFS=$'\t' read -r version path <<<"$record" || die "mise for $username: invalid $tool SDK record."
+    [[ $path == "$home"/.local/share/mise/installs/"$tool"/* ]] ||
+      die "mise for $username: unexpected $tool installation path: $path"
+    resolved=$(realpath -e -- "$path") || die "mise for $username: missing $tool installation at $path."
+    owners=$(stat -c '%u:%g' -- "$path" "$resolved") || die "Could not stat $tool SDK $path."
+    [[ $resolved == "$home"/* && -d $resolved && $owners == "$owner"$'\n'"$owner" ]] ||
+      die "mise for $username: unexpected $tool installation path or ownership: $path"
+    printf 'setup: mise for %s: installed %s@%s (%s)\n' "$username" "$tool" "$version" "$selector" >&2
+  done
+  owners=$(stat -c '%u:%g' -- "$home/.cargo" "$home/.rustup") || die "Could not stat Cargo and Rustup homes."
+  [[ -d $home/.cargo && -d $home/.rustup && ! -L $home/.cargo && ! -L $home/.rustup &&
+    $owners == "$owner"$'\n'"$owner" ]] ||
+    die "mise for $username: unexpected native Cargo or Rustup state."
+  environment=$(run_in_development_home "$username" "$home" mise env --json) ||
+    die "mise for $username: could not read the SDK environment."
+  jq -e --arg go_root "$home/.local/share/mise/installs/go/" '
+    .GOTOOLCHAIN == "local" and (.GOROOT | type == "string" and startswith($go_root))
+    and .GOBIN == (.GOROOT + "/bin")
+  ' <<<"$environment" >/dev/null || die "mise for $username: unexpected Go SDK environment."
+}
+
+setup_runtimes() {
+  local username=$1 manifest=$2 home
+  home=$(development_home "$username") || die "Could not verify the SDK account $username."
+  [[ ! -L $home/.config && ! -e $home/.config/mise && ! -L $home/.config/mise ]] ||
+    die "mise for $username: unexpected existing config path."
+  run_in_development_home "$username" "$home" install -d -m 0755 "$home/.config/mise" ||
+    die "mise for $username: could not create the config directory."
+  run_in_development_home "$username" "$home" install -m 0644 -- "$manifest" "$home/.config/mise/config.toml" ||
+    die "mise for $username: could not install the SDK manifest."
+  verify_mise_settings "$username" "$home"
+  run_in_development_home "$username" "$home" mise install >&2 || die "mise for $username: SDK installation failed."
+  verify_mise_runtimes "$username" "$home"
+
+  # Preserve mise's native cache and state. The completed Rustup bootstrap script is transient.
+  run_in_development_home "$username" "$home" rm -f -- "$home/.cache/mise/rust/rustup-init" ||
+    die "mise for $username: could not remove the completed Rustup bootstrap download."
 }
 
 setup_dotfiles() {
-  local username=$1 revision=$2 checkout=/opt/dotfiles actual
+  local username=$1 revision=$2 checkout=/opt/dotfiles actual home before after
   local origin=https://github.com/wonmin82/dotfiles.git
-  validate_username "$username"
+  home=$(development_home "$username") || die "Could not verify the dotfiles account $username."
   [[ $revision =~ ^[0-9a-f]{40}$ ]] ||
     die 'Missing or invalid DOTFILES_REVISION. Use scripts/docker-env.sh build.'
   git init -q "$checkout"
@@ -161,14 +330,20 @@ setup_dotfiles() {
   actual=$(git rev-parse --verify HEAD)
   [[ $actual == "$revision" ]] || die "Expected dotfiles $revision, received $actual."
 
+  before=$(mise_config_state "$home") || die "Dotfiles $revision: could not check the provisioned mise config."
   local -a environment=(env -i "PATH=$PATH" "LANG=$LANG")
   "${environment[@]}" HOME=/root USER=root LOGNAME=root \
     bash ./install-ubuntu-config.sh --system --force </dev/null
   local -a as_user=(runuser -u "$username" -- "${environment[@]}"
-    "HOME=/home/$username" "USER=$username" "LOGNAME=$username" bash)
+    "HOME=$home" "USER=$username" "LOGNAME=$username" bash)
   "${as_user[@]}" ./install-ubuntu-config.sh --force </dev/null
   "${as_user[@]}" ./install-vim-config.sh --force </dev/null
   "${as_user[@]}" ./install-zsh-config.sh --force </dev/null
+  after=$(mise_config_state "$home") || die "Dotfiles $revision: mise config path or ownership changed."
+  [[ $before == "$after" ]] || die "Dotfiles $revision: the provisioned mise config was modified or replaced."
+  verify_mise_settings "$username" "$home"
+  verify_mise_runtimes "$username" "$home"
+  printf 'setup: dotfiles %s preserved the mise config and effective policy for %s\n' "$revision" "$username" >&2
 }
 
 setup_ssh() {
@@ -184,7 +359,8 @@ case ${1:-} in
   validate-user) validate_username "${2:-}" ;;
   account) setup_account "${2:?Missing username}" "${3:?Missing UID}" "${4:?Missing GID}" "${5:?Missing LLVM major}" ;;
   tools) setup_tools "${2:?Missing target architecture}" ;;
+  runtimes) setup_runtimes "${2:?Missing username}" "${3:?Missing mise manifest}" ;;
   dotfiles) setup_dotfiles "${2:?Missing username}" "${3:-}" ;;
   ssh) setup_ssh "${2:?Missing username}" "${3:?Missing UID}" "${4:?Missing GID}" ;;
-  *) die 'Expected validate-user, account, tools, dotfiles, or ssh.' ;;
+  *) die 'Expected validate-user, account, tools, runtimes, dotfiles, or ssh.' ;;
 esac

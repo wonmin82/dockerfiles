@@ -584,14 +584,107 @@ The manifest follows the published set with that approved adjustment.
 Common LLVM commands have unversioned links in `/usr/local/bin`. The distro
 continues to manage `cc`, `c++`, and `ld`.
 
-The image verifies architecture-specific GitHub Release SHA-256 digests for
-[mise 2026.12.5](https://github.com/jdx/mise/releases/tag/v2026.12.5),
-[uv 0.13.13](https://github.com/astral-sh/uv/releases/tag/0.13.13), and
-[Atuin 18.26.0](https://github.com/atuinsh/atuin/releases/tag/v18.26.0) before
-installing them in `/usr/local/bin`. uv includes `uvx`. Use mise to manage
-additional language runtimes and uv with the provided system Python. Atuin
-setup and history remain in the container. Login, import, and synchronization
-are user actions.
+The CLI tool layer uses GitHub's official Latest Release API for mise, uv, and
+Atuin. It selects the exact stable GNU/Linux asset for AMD64 or ARM64 and
+verifies its SHA-256 digest against the official release metadata before
+installation in `/usr/local/bin`. Both `uv` and `uvx` come from the same archive.
+Invalid release metadata, rate limits, download or verification failures,
+and installation errors fail the build. Atuin login, import, and
+synchronization remain explicit user actions.
+
+### Language SDKs
+
+The image installs [the SDK manifest](packages/mise.toml) as
+`~/.config/mise/config.toml` for the selected development account. Ubuntu 24.04
+and 26.04 on AMD64 and ARM64 use the same selectors. Resolved versions can
+vary with build time and platform artifact availability.
+
+The SDK layer uses mise's native release eligibility rules. Its default
+24-hour minimum release age can delay selection of a newly published SDK
+when the backend knows its release date. [mise minimum release age](https://mise.jdx.dev/security.html#minimum-release-age)
+
+| SDK | Selector and included tools |
+| --- | --- |
+| Python | Latest stable ordinary CPython with a precompiled build for the platform. Includes `python`, `python3`, pip, venv, the standard library, and headers. mise verifies GitHub artifact attestations. Source builds, PyPy, and free-threaded builds are excluded from the default. |
+| Rust | Latest numbered stable toolchain. The default profile provides `rustc`, Cargo, `rust-std`, `rustdoc`, docs, rustfmt, and Clippy. Adds `rust-analyzer`, `rust-src`, and `llvm-tools` for the native host target. Rustup and Cargo use `~/.rustup` and `~/.cargo`. The SDK uses its own LLVM tooling. Missing required components fail installation. |
+| Go | Latest stable official Go SDK with `go`, `gofmt`, the standard library, and bundled tools. mise verifies SHA-256 and sets `GOROOT` and per-SDK `GOBIN` by default while dotfiles supply `GOPATH` and its usual PATH entries. `GOTOOLCHAIN=local` in the mise environment disables Go's automatic toolchain switching and downloads. |
+| Node.js | mise's native `lts` alias selects the official precompiled Node.js binary with npm and npx. Corepack is available when bundled upstream. mise verifies the SHA-256 checksum and the OpenPGP signature on the checksum file. The alias can lag the official Active LTS transition. Source builds and extra global package managers are excluded. |
+
+The baseline includes only the four SDKs and their bundled tools and libraries.
+
+Ubuntu still provides `/usr/bin/python3`, `python3-dev`, and `python3-venv` for
+system use. The activated environment selects the development Python. Variables
+computed before activation can still refer to the system Python. uv and uvx
+manage project dependencies and virtual environments, and uv can select its
+own interpreter. These commands explicitly select the Python from mise.
+
+```bash
+uv venv --python "$(mise which python)" --no-python-downloads
+UV_PYTHON="$(mise which python)" uv sync --no-python-downloads
+```
+
+Interactive Zsh uses the activation from dotfiles. Use `mise exec` for
+non-interactive commands under the development account with its own home.
+
+```bash
+mise exec -- python --version
+mise exec -- rustc --version
+mise exec -- cargo --version
+mise exec -- go version
+mise exec -- node --version
+mise exec -- npm --version
+ssh developer@host 'mise exec -- python --version'
+```
+
+Project requests override image defaults per tool, with the nearest project
+configuration taking precedence among project directories. Use `mise.toml`,
+`.tool-versions`, or the SDK-specific files below. [Configuration hierarchy](https://mise.jdx.dev/configuration.html#configuration-hierarchy) · [Idiomatic version files](https://mise.jdx.dev/dev-tools/versions.html#idiomatic-version-files)
+
+| SDK | Version files |
+| --- | --- |
+| Python | `.python-version`, `.python-versions` |
+| Rust | `rust-toolchain.toml`, `rust-toolchain` |
+| Go | `.go-version`, `go.mod`, `go.work`. mise uses a `toolchain goX.Y.Z` directive or an exact `go X.Y.Z` directive. An active workspace takes precedence over its modules. |
+| Node.js | `.nvmrc`, `.node-version`, and `package.json` with a Node.js `devEngines.runtime` declaration. |
+
+Inside a mise environment, `RUSTUP_TOOLCHAIN` selects the Rust toolchain ahead
+of Rustup's own file lookup. Enabling the Rust version files lets mise pick up
+the project's Rust request. Check the selection with
+`mise exec -- rustup show active-toolchain`.
+
+Startup, SSH login, shell activation, and directory changes leave SDK installs
+and updates to the user. Run `mise install` explicitly for missing SDKs,
+`mise use` to change a request, or `mise upgrade` to update installed versions
+within the configured selectors. User changes, native installation state,
+shims, and any mise lockfiles stay in the container.
+
+Use these commands to check installed CLI and SDK versions and current SDK requests.
+
+```bash
+mise --version
+uv --version
+uvx --version
+atuin --version
+mise ls --installed
+mise ls --current
+```
+
+### Download verification
+
+Dynamic SHA-256 checks trust the official GitHub release metadata. They detect
+a mismatch between the downloaded bytes and the published digest. If someone
+substitutes both the artifact and its digest at the official source, the check
+can still pass. An independently retained trusted hash would detect that
+change.
+
+On Linux, mise's native Rust backend downloads and runs the bootstrap script
+from `https://sh.rustup.rs` over HTTPS. mise supplies no independent bootstrap
+digest or signature check. After bootstrapping, Rustup performs its native
+distribution checksum checks when installing the toolchain and components.
+The build depends on the publishers' availability, asset naming, verification
+data, and continued mise policy compatibility. [mise Rust backend](https://github.com/jdx/mise/blob/main/src/plugins/core/rust.rs)
+
+### Dotfiles, build cache, and updates
 
 Every `build` resolves the current [dotfiles main](https://github.com/wonmin82/dotfiles),
 installs the verified commit, and records its SHA on the image. The Ubuntu
@@ -599,13 +692,22 @@ system installer runs as root. The Ubuntu user, Vim, and Zsh installers run
 with the selected account's UID, GID, and home. The checkout stays at
 `/opt/dotfiles`. Run `install-plugins && exec zsh` to initialize Antidote plugins.
 The dotfiles SHA does not pin those plugin revisions. The standard build
-reuses unchanged system and tool installation layers when the account changes.
-Force a fresh base and package update when needed:
+can reuse earlier CLI and SDK layers when the dotfiles revision changes.
+The build checks the provisioned mise config before and after dotfiles
+installation and fails if its path, contents, ownership, or effective policy
+changes.
+
+Latest releases are resolved when the corresponding installation layers run.
+An ordinary build may reuse versions already in the Docker cache. Use
+`--no-cache` to rerun the layers and `--pull` to also check for a newer base.
+Fresh layers log the architecture, selected CLI tags, assets, digests and
+verification results, installed CLI and SDK versions, and mise policy checks.
+A cache hit can reuse the results without replaying the install logs.
 
 ```bash
 ./scripts/docker-env.sh docker build
+./scripts/docker-env.sh docker build --no-cache
 ./scripts/docker-env.sh docker build --pull --no-cache
-./scripts/docker-env.sh docker status
 ```
 
 A rebuilt tag leaves an existing container on its original image ID. After
@@ -637,11 +739,11 @@ man pages, Vim documentation, Zsh, tmux, CMake/Ninja, Autotools, GDB, cscope,
 Git docs/email, Doxygen/Graphviz, and common diagnostics remain. Universal
 Ctags replaces Exuberant Ctags, ripgrep replaces ack, Python 3 and uv replace
 the older Python and virtualenv stacks, and Atuin covers interactive history.
-Use mise for language SDKs previously installed in bulk, including Node.js,
-Go, Ruby, Java, and Rust. Other old opt-in utilities, documentation generators,
-archive formats, VCS clients, and specialist development libraries can be
-installed as needed. The old PPA and third-party runtime repositories, Python 2,
-Mono/PHP bundles, GCC non-C/C++/Fortran languages and multilib, tasksel, HSTR,
+Use mise to add optional SDKs such as Ruby and Java. Other old opt-in
+utilities, documentation generators, archive formats, VCS clients, and
+specialist development libraries can be installed as needed. The old PPA and
+third-party runtime repositories, Python 2, Mono/PHP bundles, GCC
+non-C/C++/Fortran languages and multilib, tasksel, HSTR,
 automatic dotfiles buildpkg, forced mirrors, and the /bin/sh override were
 removed. Legacy images may contain credentials from their original build flow.
 
@@ -649,7 +751,8 @@ removed. Legacy images may contain credentials from their original build flow.
 
 Run `./tests/run.sh` with Bash, ShellCheck, shfmt, Hadolint, and actionlint
 already available. It checks shell syntax, lint and formatting, the Dockerfile,
-the Actions workflow, package manifests, and the presence of required files.
+the Actions workflow, APT package manifests, and the presence of required
+files, including the mise manifest.
 It fails on missing tools and runs without network access, Docker, or code
 changes. GitHub Actions prepares pinned validators on its ephemeral hosted
 runner and invokes the same script for pull requests, main pushes, and manual
@@ -660,7 +763,9 @@ Do not install, upgrade, or remove software, change host configuration, or
 use a Colima VM operation, Docker build, image pull, or container run as a
 verification workaround.
 Run available static checks locally and use CI for the full suite. Static
-checks do not execute the configuration parser or config commands, exercise
-Colima VM lifecycle or resource changes, build Docker images, run dotfiles
-installers, or open SSH sessions. Platform and runtime behavior require their
-own verification.
+checks leave the configuration commands, Colima lifecycle and resource
+changes, Docker builds, dotfiles and SDK installers, and SSH sessions
+unexercised. On all four Ubuntu and architecture combinations, actual
+downloads and installation, SDK activation and runtime compatibility, Docker
+cache behavior, image size, and setup time require separate runtime
+verification.

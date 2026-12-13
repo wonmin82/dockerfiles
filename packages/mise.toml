@@ -1,0 +1,29 @@
+[tools]
+python = "latest"
+rust = { version = "latest", profile = "default", components = ["rust-analyzer", "rust-src", "llvm-tools"] }
+go = "latest"
+node = "lts"
+
+[settings]
+auto_install = false
+idiomatic_version_file_enable_tools = [
+    "python",
+    "rust",
+    "go",
+    "node",
+]
+
+[settings.python]
+compile = false
+github_attestations = true
+
+[settings.node]
+compile = false
+verify = true
+gpg_verify = true
+
+[settings.go]
+skip_checksum = false
+
+[env]
+GOTOOLCHAIN = "local"

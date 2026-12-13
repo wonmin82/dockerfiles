@@ -27,6 +27,9 @@ ARG DEV_GID=1000
 RUN bash /usr/local/lib/dockerfiles/setup.sh account "${DEV_USER}" "${DEV_UID}" "${DEV_GID}" "${LLVM_VERSION}"
 ENV LANG=en_US.UTF-8 TZ=Asia/Seoul
 
+RUN --mount=type=bind,source=packages/mise.toml,target=/tmp/mise.toml \
+    bash /usr/local/lib/dockerfiles/setup.sh runtimes "${DEV_USER}" /tmp/mise.toml
+
 ARG DOTFILES_REVISION
 RUN bash /usr/local/lib/dockerfiles/setup.sh dotfiles "${DEV_USER}" "${DOTFILES_REVISION:-}"
 
