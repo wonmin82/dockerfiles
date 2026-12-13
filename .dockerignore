@@ -5,6 +5,8 @@
 !packages/llvm.txt
 !packages/mise.toml
 !scripts/install-packages.sh
+!scripts/install-ca.sh
+!scripts/validate-ca.sh
 !scripts/setup.sh
 !scripts/entrypoint.sh
 !scripts/public-key.sh

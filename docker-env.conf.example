@@ -15,6 +15,9 @@
 # docker.uid=1000
 # docker.gid=1000
 
+# Optional custom CA certificate or PEM bundle for image builds.
+# docker.ca_cert=~/certs/company-ca.pem
+
 # Container creation options
 # docker.workspace=~/work/my-project
 # docker.ssh_port=11022

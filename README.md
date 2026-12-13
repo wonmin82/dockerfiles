@@ -139,6 +139,7 @@ resource checks run only in commands that need them.
 | `docker.user` | Valid development user and group name | `developer` |
 | `docker.uid` | Decimal ID from 1 to 4294967294 | `1000` |
 | `docker.gid` | Decimal ID from 1 to 4294967294 | `1000` |
+| `docker.ca_cert` | Path to one PEM CA certificate or a PEM bundle | No custom CA |
 | `docker.workspace` | Host directory path | No bind mount |
 | `docker.ssh_port` | TCP port from 1 to 65535 | Derived from Ubuntu and platform |
 | `docker.ssh_bind` | Unbracketed IPv4 or IPv6 address | `127.0.0.1` |
@@ -148,6 +149,7 @@ resource checks run only in commands that need them.
 The Colima resource limit is 8388607 for each setting. Resource requests
 apply to `colima start`. The workspace, SSH port, bind address and public key
 apply only to `docker create`. The identity path applies only to `docker ssh`.
+The CA path selects a certificate for `docker build`.
 `--pull`, `--no-cache`, `--data` and `--forward-agent` are CLI-only options
 for their respective lifecycle commands.
 
@@ -185,15 +187,15 @@ that differs from the defaults.
 
 | Command | Behavior | Command-specific options |
 | --- | --- | --- |
-| `build` | Build or update the image tag | `--pull`, `--no-cache` |
+| `build` | Build or update the image tag | `--pull`, `--no-cache`, `--ca-cert PATH`, `--no-ca-cert` |
 | `create` | Create a stopped container from the managed image and install its login key | `--workspace PATH`, `--ssh-port PORT`, `--ssh-bind ADDRESS`, `--ssh-public-key PATH` |
 | `start` | Start the container, or succeed if it is running | |
 | `stop` | Stop the container, or succeed if it is already stopped | |
 | `restart` | Restart the container, or start it if stopped | |
 | `ssh` | SSH to the published address of the running container | `--identity-file PATH`, `--forward-agent` |
 | `shell` | Open a developer Zsh login shell via Docker exec | |
-| `config` | Show resolved settings and expected targets offline | Creation options and `--identity-file PATH` |
-| `status` | Show settings and actual image, container, workspace and SSH port state | |
+| `config` | Show resolved settings and expected targets offline | Creation options, `--identity-file PATH`, `--ca-cert PATH`, `--no-ca-cert` |
+| `status` | Show settings and actual image, container, workspace, SSH port and build metadata | |
 | `remove` | Delete the stopped managed container and its writable layer | |
 | `remove-image` | Remove the managed image tag after checking for container references | |
 | `help` | Print help without Docker | |
@@ -231,6 +233,126 @@ Keep the same resolved selectors across commands for an environment.
 ./scripts/docker-env.sh docker start --platform linux/amd64
 ./scripts/docker-env.sh docker ssh --platform linux/amd64
 ```
+
+### Custom CA certificates
+
+On a network that requires a private CA, use a PEM file obtained from an
+authority you trust. Keep it outside the checkout. A file can contain one
+root or intermediate CA or multiple CA certificates. To assemble a bundle
+from two PEM files with or without final newlines, use:
+
+```bash
+{ cat root-ca.crt; printf '\n'; cat intermediate-ca.crt; printf '\n'; } > company-ca.pem
+./scripts/docker-env.sh docker build --ca-cert company-ca.pem
+./scripts/docker-env.sh docker config --ca-cert company-ca.pem
+```
+
+To apply the same selection on subsequent builds, set it in your personal
+configuration:
+
+```ini
+docker.ca_cert=~/certs/company-ca.pem
+```
+
+On `docker build` and `docker config`, `--ca-cert PATH` overrides the file
+and `--no-ca-cert` selects no custom CA while retaining the other file
+settings. Each option may appear once and the two are mutually exclusive.
+`--no-config` skips the entire file, including any CA setting. You can combine
+it with `--ca-cert`. Relative CLI paths use the invocation directory.
+Relative configuration paths use the selected configuration file's directory
+and leading `~/` uses `HOME`. The existing literal path grammar and full-file
+validation apply.
+
+The managed build requires a readable regular file or a symlink to one.
+It checks a private snapshot of the file before contacting Docker. Each PEM
+X.509 certificate needs Basic Constraints `CA:TRUE`, Certificate Sign when
+Key Usage is present, and a current validity period. Intermediate CAs are
+accepted without a complete chain. Empty files, expired or not-yet-valid
+certificates, leaf certificates, malformed PEM, private keys, PKCS#12, DER,
+and mixed non-certificate data cause the build to fail. OpenSSL or LibreSSL
+and the standard validation utilities are required on the host only for
+CA-enabled builds. A missing or unreadable CA file does not prevent
+configuration inspection or management of existing resources.
+
+The build sends the validated snapshot only as the BuildKit secret
+`custom_ca`. Its raw SHA-256 is the `CUSTOM_CA_SHA256` build argument. The
+registration layer checks the request and secret together, adds individual
+CA files to Ubuntu trust, and verifies their fingerprints in the combined
+public and private bundle. The digest first affects this layer, after
+prerequisites and before LLVM. Identical file bytes can reuse the cache even
+at a different path. Adding, changing or removing the CA selection changes
+the registration layer and its downstream dependencies. A dotfiles-only
+revision change can reuse the CA and SDK layers. Cache reuse depends on other
+build inputs and available layers. `--pull` and `--no-cache` work as before.
+The CLI checks the certificate dates on every CA-enabled build, including
+when Docker can reuse the registration layer.
+
+`docker config` shows the next build's requested path or `none` and its
+source without connecting to Docker. `docker status` also shows CA build
+metadata for the current image tag and each selected existing container.
+Each resource reports a digest, explicit `none`, legacy/unknown metadata
+(missing label), or invalid metadata. These fields record build-time state.
+The current trust store may have changed since the image was built.
+
+Replace the CA file and rebuild to renew it. Run
+`./scripts/docker-env.sh docker build --no-ca-cert` for a one-time removal
+from the new image, or remove the configuration key for subsequent builds.
+Both operations reuse the existing image tag. A container keeps its original
+image and trust configuration until you back up its data and explicitly
+stop, remove, create and start it. Follow the
+[container backup instructions](#optional-workspace-and-data) and reuse its
+creation settings. Installed CA material can persist in old images,
+containers, build caches, and exported or pushed images. Check your
+organization's distribution policy before sharing an image and review those
+resources separately when retiring a CA.
+
+#### Tool and SDK trust
+
+APT/aptitude, curl, Git, wget, Go, mise, Rustup and Cargo use system trust
+through their Ubuntu or upstream TLS implementations. Atuin's native TLS
+also uses the OpenSSL trust paths. The following variables are available
+only for CA-enabled images in SDK and dotfiles provisioning, managed shells,
+and both interactive and non-interactive SSH sessions. Child processes,
+including new tmux servers, subshells and `mise exec`, inherit them. Attach
+to a tmux server started with those settings or restart an older server
+when changing its environment.
+
+| Setting | Reason |
+| --- | --- |
+| `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` | Gives precompiled Python's OpenSSL and statically linked OpenSSL clients a stable trust path. uv and uvx honor the same complete bundle instead of their bundled Mozilla roots. |
+| `REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt` | Lets Requests and pip's supported bundle override include the system CAs. |
+| `NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt` | Adds the combined system bundle alongside Node.js's built-in trust for Node and npm. |
+
+These settings preserve TLS and artifact verification. See the
+[mise TLS FAQ](https://mise.jdx.dev/faq.html#how-does-mise-handle-tls-certificates),
+[uv TLS documentation](https://docs.astral.sh/uv/concepts/authentication/certificates/),
+[pip HTTPS certificates](https://pip.pypa.io/en/stable/topics/https-certificates/),
+and [Node.js CA environment variable](https://nodejs.org/api/cli.html#node_extra_ca_certsfile).
+
+Direct `docker exec` commands use the installed system CAs. To pass the
+application-specific values as well, add the settings from the table as
+`-e KEY=value` arguments before the container ID when targeting a
+CA-enabled container. For example, add
+`-e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` for an arbitrary uv
+command. Managed `docker shell` reads the settings from the running
+container, so its environment can differ from the image currently tagged.
+
+#### Build boundaries
+
+Host Git access to resolve the dotfiles revision, Dockerfile frontend
+retrieval, base image pulls, the APT bootstrap and prerequisites all need
+working trust independently. Registration changes trust inside the image
+for subsequent steps only. Host trust, Docker Engine trust, and the Colima
+VM are managed separately.
+
+When using `docker build` directly, a CA-enabled request needs both
+`--secret "id=custom_ca,src=/path/to/ca.pem"` and
+`--build-arg "CUSTOM_CA_SHA256=<raw SHA-256>"`. The default argument
+`none` requires the secret to be absent when the layer executes. Direct
+builds skip the CLI's preflight. BuildKit excludes secret bytes from its
+cache key, so a cache hit may skip secret presence, digest and expiry
+checks. Use the managed CLI for per-request validation. See
+[Docker's build cache rules](https://docs.docker.com/build/cache/invalidation/#build-secrets).
 
 ### Development account
 
