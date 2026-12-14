@@ -21,12 +21,14 @@ gdb
 gettext
 gfortran
 git
+git-delta
 git-doc
 git-email
 graphviz
 htop
 iproute2
 jq
+less
 libboost-all-dev
 libboost-doc
 libffi-dev
