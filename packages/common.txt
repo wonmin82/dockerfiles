@@ -2,10 +2,8 @@
 autoconf
 automake
 bash
-bat
 bind9-dnsutils
 bison
-btop
 build-essential
 bzip2
 cmake
@@ -21,7 +19,6 @@ gdb
 gettext
 gfortran
 git
-git-delta
 git-doc
 git-email
 graphviz
@@ -68,5 +65,4 @@ wget
 xz-utils
 zip
 zlib1g-dev
-zoxide
 zsh

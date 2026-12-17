@@ -4,10 +4,11 @@ export LC_ALL=C
 
 cd -- "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 scripts=(scripts/docker-env.sh scripts/docker-env-config.sh scripts/entrypoint.sh scripts/install-ca.sh
-  scripts/install-packages.sh scripts/public-key.sh scripts/setup.sh scripts/validate-ca.sh tests/run.sh)
+  scripts/install-packages.sh scripts/public-key.sh scripts/setup.sh scripts/validate-ca.sh tests/run.sh
+  tests/setup-checks.sh)
 
 missing=0
-for tool in bash shellcheck shfmt hadolint actionlint awk; do
+for tool in bash shellcheck shfmt hadolint actionlint awk jq python3; do
   if ! command -v "$tool" >/dev/null; then
     printf 'Missing required static validation tool: %s\n' "$tool" >&2
     missing=1
@@ -62,4 +63,12 @@ awk '
     exit failed
   }
 ' packages/common.txt packages/llvm.txt
+# mise installs these tools. Dependencies and recommends may still bring them in.
+if grep -Fxn -e bat -e btop -e git-delta -e zoxide packages/common.txt; then
+  printf 'packages/common.txt must not list tools that mise installs.\n' >&2
+  exit 1
+fi
+
+printf 'Running offline setup fixture tests\n'
+bash tests/setup-checks.sh
 printf 'Static validation passed\n'
