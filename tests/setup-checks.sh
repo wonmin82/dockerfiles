@@ -73,6 +73,12 @@ expect_output() {
   if grep -Eq -- "$pattern" "$scratch/stdout"; then report ok "$name"; else report fail "$name" "missing /$pattern/"; fi
 }
 
+# expect_stderr NAME TEXT: the last case printed TEXT to standard error.
+expect_stderr() {
+  local name=$1 text=$2
+  if grep -Fq -- "$text" "$scratch/stderr"; then report ok "$name"; else report fail "$name" "missing '$text'"; fi
+}
+
 readonly fingerprint=$mise_key_fingerprint
 readonly other_fingerprint=0123456789ABCDEF0123456789ABCDEF01234567
 readonly subkey_fingerprint=1111111111111111111111111111111111111111
@@ -516,17 +522,34 @@ rows_case() {
   else
     changed_installed=$(installed_from "$changed_documents")
   fi
-  mise_tool_rows "$changed_documents" "$changed_installed" linux-arm64 "$home"
+  mise_tool_rows "$changed_documents" "$changed_installed" "$home"
 }
-coincident_case() { mise_tool_rows "$coincident" "$(installed_from "$coincident")" linux-arm64 "$home"; }
+coincident_case() { mise_tool_rows "$coincident" "$(installed_from "$coincident")" "$home"; }
+malformed_case() { mise_tool_rows "$(jq -c "$1" <<<"$documents")" "$installed" "$home"; }
 
 expect_pass 'accept the manifest with distinct Python versions' rows_case
 expect_output 'select Python latest as the default' $'^python\t3\\.15\\.3\tlatest\tdefault\t'
 expect_output 'keep Python 3.14 as the secondary version' $'^python\t3\\.14\\.4\t3\\.14\tsecondary\t'
-expect_output 'record Python attestations' $'^python\t3\\.15\\.3\t.*\tsha256 \\+ github-attestations$'
-expect_output 'accept the Rust stable channel' $'^rust\tstable\tstable\tdefault\t.*\tRustup distribution checksums$'
-expect_output 'report a relayed digest' $'^zoxide\t.*\\(digest from mise-versions\\)$'
+expect_output 'accept the Rust stable channel' $'^rust\tstable\tstable\tdefault\t'
 if [[ $(wc -l <"$scratch/stdout") == 12 ]]; then report ok 'list every tool installation'; else report fail 'list every tool installation' 'unexpected row count'; fi
+# Rows name the installation only, so no log line can read as integrity evidence.
+if awk -F '\t' 'NF != 5 { exit 1 }' "$scratch/stdout"; then
+  report ok 'report no artifact or integrity claim in tool rows'
+else
+  report fail 'report no artifact or integrity claim in tool rows' 'unexpected row fields'
+fi
+# mise owns artifact verification. Lockfile records that it writes without a
+# published digest, attestation or URL are valid for every tool.
+expect_pass 'accept a lockfile with no platform artifact records' \
+  rows_case '.lock.tools |= map_values(map(with_entries(select(.key | startswith("platforms.") | not))))'
+expect_pass 'accept a checksum that mise computed locally' \
+  rows_case '.lock.tools.bat[0]["platforms.linux-arm64"].checksum = "blake3:\("a" * 64)"'
+expect_pass 'accept an artifact record without a checksum or URL' \
+  rows_case '.lock.tools.btop[0]["platforms.linux-arm64"] |= del(.checksum, .url)'
+expect_pass 'accept Python without a recorded provenance field' \
+  rows_case 'del(.lock.tools.python[]["platforms.linux-arm64"].provenance)'
+expect_pass 'accept a digest without a recorded checksum source' \
+  rows_case 'del(.lock.tools.zoxide[0]["platforms.linux-arm64"].checksum_source)'
 expect_pass 'share one Python installation for coincident requests' coincident_case
 expect_output 'bind both Python requests to the shared default' $'^python\t3\\.14\\.4\tlatest,3\\.14\tdefault\t'
 expect_fail 'reject Python requests in the wrong order' 'configured requests' \
@@ -537,24 +560,16 @@ expect_fail 'reject a latest Python older than 3.14' 'older version than the 3.1
   rows_case '.lock.tools.python[1].version = "3.13.9"'
 expect_fail 'reject a Python request bound twice' 'the lockfile binds' \
   rows_case '.lock.tools.python[0].specifiers = ["3.14", "latest"]'
-expect_fail 'reject Python without recorded attestations' 'attestations are not recorded' \
-  rows_case 'del(.lock.tools.python[1]["platforms.linux-arm64"].provenance)'
 expect_fail 'reject a numbered Rust toolchain for the stable request' 'does not satisfy stable' \
   rows_case '.lock.tools.rust[0].version = "1.100.1"'
 expect_fail 'reject changed Rust components' 'rust: expected the default profile' \
   rows_case '.config.tools.rust.components = ["rust-src"]'
-expect_fail 'reject a locally hashed artifact' 'no SHA-256 or SHA-512 digest' \
-  rows_case '.lock.tools.bat[0]["platforms.linux-arm64"].checksum = "blake3:\("a" * 64)"'
-expect_fail 'reject an artifact without a checksum' 'no SHA-256 or SHA-512 digest' \
-  rows_case 'del(.lock.tools.btop[0]["platforms.linux-arm64"].checksum)'
-expect_fail 'reject an artifact without a URL' 'no HTTPS artifact URL' \
-  rows_case 'del(.lock.tools.delta[0]["platforms.linux-arm64"])'
-expect_fail 'reject a plain HTTP artifact URL' 'no HTTPS artifact URL' \
-  rows_case '.lock.tools.go[0]["platforms.linux-arm64"].url |= sub("^https"; "http")'
 expect_fail 'reject an odd Node.js major for the LTS request' 'does not satisfy lts' \
   rows_case '.lock.tools.node[0].version = "25.9.0"'
 expect_fail 'reject a tool missing from the lockfile' 'locked tools' \
   rows_case 'del(.lock.tools.lazydocker)'
+expect_fail 'reject a malformed lockfile entry' 'go: invalid global lockfile entries' \
+  malformed_case '.lock.tools.go[0].specifiers = "latest"'
 expect_fail 'reject an extra configured tool' 'configured tools' \
   rows_case '.config.tools.jq = "latest"'
 expect_fail 'reject a CLI tool installed at another version' 'differ from locked' \
@@ -665,7 +680,7 @@ tool_case() {
   fixture_tool=$1
   fixture_version=$2
   verify_tool_installation developer "$fs_home" "$tool_owner" "$rust_host" \
-    "$1"$'\t'"$2"$'\t'"$3"$'\t'"$4"$'\t'"$fs_installs/$1/$2"$'\t'sha256
+    "$1"$'\t'"$2"$'\t'"$3"$'\t'"$4"$'\t'"$fs_installs/$1/$2"
 }
 bat_fallback() {
   fixture_default=$scratch/fs/system/bat
@@ -717,6 +732,13 @@ uv_missing_uvx() {
 }
 
 expect_pass 'accept bat with its embedded assets' fresh tool_case bat 0.27.0 latest default
+# The log reports the checks that ran, not artifact authenticity.
+if grep -Fxq "setup: mise for developer: bat@0.27.0: verified default request latest at $fs_installs/bat/0.27.0" \
+  "$scratch/stderr" && ! grep -Eiq 'sha-?(256|512)|digest|checksum|attest|provenance|signature|authentic' "$scratch/stderr"; then
+  report ok 'log the installation check without an integrity claim'
+else
+  report fail 'log the installation check without an integrity claim' 'unexpected log line'
+fi
 expect_pass 'accept btop with its distributed themes' fresh tool_case btop 1.4.8 latest default
 expect_pass 'accept uv and uvx from one installation' fresh tool_case uv 0.13.17 latest default
 expect_pass 'accept the default Python' fresh tool_case python 3.15.3 latest default
@@ -787,6 +809,96 @@ expect_fail 'detect a config replaced with the same content' 'modified or replac
 expect_fail 'reject a missing lockfile' 'Expected a regular file at .*mise.lock' fresh_state state_missing_lockfile
 expect_fail 'reject a linked lockfile' 'Expected a regular file at .*mise.lock' fresh_state state_linked_lockfile
 expect_fail 'reject a lockfile owned by another account' 'Unexpected ownership for .*mise.lock' fresh_state state_owner
+
+#
+# Native verification settings, read in the shape of
+# `mise settings ls --all --json-extended` from the image manifest.
+#
+printf '# native verification settings\n'
+settings_json=$(jq -c --arg config "$home/.config/mise/config.toml" '
+  def entries: with_entries(.value |= if type == "object" then entries else {value: ., source: $config} end);
+  .config.settings | entries
+  | .paranoid = {value: false} | .locked = {value: false} | .use_versions_host = {value: true}
+' <<<"$documents")
+settings_case() {
+  local change=${1:-.}
+  # shellcheck disable=SC2329 # verify_mise_settings runs mise through this function.
+  run_in_development_home() { jq -c "$change" <<<"$settings_json"; }
+  verify_mise_settings developer "$home"
+}
+manifest_defaults_case() {
+  jq -e '.config.settings | (has("paranoid") or has("locked") or has("use_versions_host")) | not' <<<"$documents"
+}
+
+expect_pass 'accept the native verification settings of the manifest' settings_case
+expect_pass 'leave paranoid mode, locked mode and the version service at their defaults' manifest_defaults_case
+expect_fail 'reject disabled Python attestations' 'python.github_attestations: expected true' \
+  settings_case '.python.github_attestations.value = false'
+expect_fail 'reject disabled Node.js checksums' 'node.verify: expected true' settings_case '.node.verify.value = false'
+expect_fail 'reject disabled Node.js signatures' 'node.gpg_verify: expected true' \
+  settings_case '.node.gpg_verify.value = false'
+expect_fail 'reject skipped Go checksums' 'go.skip_checksum: expected false' settings_case '.go.skip_checksum.value = true'
+expect_fail 'reject a disabled lockfile' 'lockfile: expected true' settings_case '.lockfile.value = false'
+expect_fail 'reject automatic installation' 'auto_install: expected false' settings_case '.auto_install.value = true'
+expect_fail 'reject a verification setting from another config' 'node.gpg_verify must come from' \
+  settings_case '.node.gpg_verify.source = "/home/developer/project/mise.toml"'
+expect_fail 'reject a missing verification setting' 'python.github_attestations must come from' \
+  settings_case 'del(.python.github_attestations)'
+
+#
+# Failure propagation from the native lock and install steps.
+#
+printf '# mise lock and install failures\n'
+runtime_home=$scratch/runtime/home/developer
+runtime_calls=$scratch/runtime-calls
+runtime_case() {
+  local lock_error=${1-} install_error=${2-}
+  rm -rf -- "$scratch/runtime" "$runtime_calls"
+  mkdir -p "$runtime_home"
+  # Stand-ins for the account, the image architecture, the checks around the
+  # native steps, and mise, which fails with the given native message.
+  # shellcheck disable=SC2329 # setup_runtimes calls these functions.
+  {
+    development_home() { printf '%s\n' "$runtime_home"; }
+    dpkg() { printf 'arm64\n'; }
+    run_in_development_home() {
+      shift 2
+      while [[ $# -gt 0 && $1 == *=* ]]; do shift; done
+      "$@"
+    }
+    verify_mise_settings() { printf 'verify settings\n' >>"$runtime_calls"; }
+    verify_mise_tools() { printf 'verify tools\n' >>"$runtime_calls"; }
+    mise() {
+      local error=''
+      printf 'mise %s\n' "$*" >>"$runtime_calls"
+      case $1 in
+        lock) error=$lock_error ;;
+        install) error=$install_error ;;
+      esac
+      if [[ -n $error ]]; then
+        printf 'mise ERROR %s\n' "$error" >&2
+        return 1
+      fi
+    }
+  }
+  setup_runtimes developer packages/mise.toml
+}
+lock_failure() { runtime_case 'bat@0.27.0: checksum mismatch'; }
+install_failure() { runtime_case '' 'python@3.15.3: GitHub attestation verification failed'; }
+runtime_calls_are() {
+  if [[ $(cat -- "$runtime_calls") == "$2" ]]; then report ok "$1"; else report fail "$1" 'unexpected mise calls'; fi
+}
+
+expect_pass 'lock, install and verify the tools in order' runtime_case
+runtime_calls_are 'lock for the image platform before installing' \
+  $'verify settings\nmise lock --global --platform linux-arm64\nmise install\nverify tools'
+expect_fail 'stop the build when mise lock fails' 'could not resolve and lock the tools for linux-arm64' lock_failure
+expect_stderr 'pass on the native lock error' 'mise ERROR bat@0.27.0: checksum mismatch'
+runtime_calls_are 'install nothing after a failed lock' $'verify settings\nmise lock --global --platform linux-arm64'
+expect_fail 'stop the build when mise install fails' 'tool installation failed' install_failure
+expect_stderr 'pass on the native install error' 'mise ERROR python@3.15.3: GitHub attestation verification failed'
+runtime_calls_are 'skip the installation checks after a failed install' \
+  $'verify settings\nmise lock --global --platform linux-arm64\nmise install'
 
 #
 # Embedded Python programs and the version line parser.

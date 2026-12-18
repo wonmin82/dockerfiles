@@ -69,6 +69,15 @@ if grep -Fxn -e bat -e btop -e git-delta -e zoxide packages/common.txt; then
   exit 1
 fi
 
+printf 'Checking the GitHub API and token policy\n'
+# The build makes no GitHub REST API requests of its own, accepts no GitHub
+# token, and keeps mise's default version service.
+if grep -rnIi -e 'api\.github\.com' -e 'github_token' -e 'gh_token' -e 'use_versions_host' \
+  Dockerfile docker-env.conf.example packages scripts; then
+  printf 'The build must not query the GitHub API, use a GitHub token, or override use_versions_host.\n' >&2
+  exit 1
+fi
+
 printf 'Running offline setup fixture tests\n'
 bash tests/setup-checks.sh
 printf 'Static validation passed\n'

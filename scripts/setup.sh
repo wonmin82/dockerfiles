@@ -386,10 +386,11 @@ mise_state() {
 
 # Check the configured requests, the global lockfile and the installed mise
 # records against the image policy. Print one row per installed tool version:
-# tool, version, bound requests, role, install path and integrity evidence.
+# tool, version, bound requests, role and install path. Artifact verification
+# belongs to mise, so the lockfile's artifact records are not checked here.
 mise_tool_rows() {
-  local documents=$1 installed=$2 platform=$3 home=$4
-  jq -nr --argjson documents "$documents" --argjson installed "$installed" --arg platform "$platform" \
+  local documents=$1 installed=$2 home=$3
+  jq -nr --argjson documents "$documents" --argjson installed "$installed" \
     --arg config "$home/.config/mise/config.toml" --arg installs "$home/.local/share/mise/installs" '
     def expected: {
       atuin: ["latest"], bat: ["latest"], btop: ["latest"], delta: ["latest"], go: ["latest"],
@@ -409,24 +410,6 @@ mise_tool_rows() {
       else false end;
     def numbers: split(".") | map(tonumber);
     def binds($request): any(.specifiers[]; . == $request);
-    # Every downloaded artifact needs an HTTPS URL and a SHA-256 or SHA-512
-    # digest. The Rust toolchain has none because Rustup downloads it.
-    def evidence($tool):
-      (.["platforms." + $platform] // {}) as $artifact
-      | if $tool == "rust" and $artifact.url == null then "Rustup distribution checksums"
-        elif ($artifact.url | type) != "string" or ($artifact.url | startswith("https://") | not) then
-          error("\($tool)@\(.version): the lockfile has no HTTPS artifact URL for \($platform)")
-        elif ($artifact.checksum | type) != "string"
-          or ($artifact.checksum | test("\\A(sha256:[0-9a-f]{64}|sha512:[0-9a-f]{128})\\z") | not) then
-          error("\($tool)@\(.version): the \($platform) artifact has no SHA-256 or SHA-512 digest (lockfile checksum: \($artifact.checksum // "none"))")
-        elif $tool == "python" and $artifact.provenance != "github-attestations" then
-          error("\($tool)@\(.version): GitHub artifact attestations are not recorded for \($platform)")
-        else
-          ($artifact.checksum | split(":")[0])
-          + (($artifact.provenance // null)
-            | if . == null then "" elif type == "string" then " + " + . else " + " + (keys | join("+")) end)
-          + (($artifact.checksum_source // null) | if . == null then "" else " (digest from " + . + ")" end)
-        end;
 
     ($documents.config.tools // {}) as $tools
     | ($documents.lock.tools // {}) as $locked
@@ -474,7 +457,7 @@ mise_tool_rows() {
       else
         [$tool, $entry.version, ($entry.specifiers | join(",")),
           (if ($entry | binds($requests[0])) then "default" else "secondary" end),
-          $matches[0].install_path, ($entry | evidence($tool))] | @tsv
+          $matches[0].install_path] | @tsv
       end
   '
 }
@@ -620,10 +603,10 @@ verify_mise_go_environment() {
 # Verify one installed tool version from a mise_tool_rows row: its directory,
 # executables, default selection, version and essential contents.
 verify_tool_installation() {
-  local username=$1 home=$2 owner=$3 rust_host=$4 tool version requests role path evidence
+  local username=$1 home=$2 owner=$3 rust_host=$4 tool version requests role path
   local context root command executable resolved selected output listing first=''
   local -a commands
-  IFS=$'\t' read -r tool version requests role path evidence <<<"$5" || die "mise for $username: invalid tool row."
+  IFS=$'\t' read -r tool version requests role path <<<"$5" || die "mise for $username: invalid tool row."
   context="mise for $username: $tool@$version"
   root=$(verify_install_root "$home" "$owner" "$tool" "$path") || die "$context: unsafe installation path."
   case $tool in
@@ -698,7 +681,7 @@ verify_tool_installation() {
       esac
       ;;
   esac
-  printf 'setup: %s: verified %s request %s at %s (%s)\n' "$context" "$role" "$requests" "$root" "$evidence" >&2
+  printf 'setup: %s: verified %s request %s at %s\n' "$context" "$role" "$requests" "$root" >&2
 }
 
 # Verify the global config, lockfile, SDKs and CLI tools as installed. The
@@ -717,8 +700,8 @@ verify_mise_tools() {
     die "mise for $username: could not read the global config and lockfile."
   installed=$(run_mise_offline "$username" "$home" ls --installed --current --json) ||
     die "mise for $username: could not list installed tools."
-  output=$(mise_tool_rows "$documents" "$installed" "$platform" "$home") ||
-    die "mise for $username: the tool, lockfile or integrity policy check failed."
+  output=$(mise_tool_rows "$documents" "$installed" "$home") ||
+    die "mise for $username: the tool or lockfile check failed."
   mapfile -t rows <<<"$output"
   for row in "${rows[@]}"; do
     verify_tool_installation "$username" "$home" "$owner" "$rust_host" "$row"
@@ -741,8 +724,9 @@ setup_runtimes() {
   run_in_development_home "$username" "$home" install -m 0644 -- "$manifest" "$home/.config/mise/config.toml" ||
     die "mise for $username: could not install the tool manifest."
   verify_mise_settings "$username" "$home"
-  # Resolve each request once and verify this platform's artifacts. The
-  # installation then follows the recorded versions, URLs and checksums.
+  # Resolve each request once for this platform, then install the locked
+  # versions. mise verifies the artifacts natively, and any lock or install
+  # failure, including a verification failure, stops the build.
   run_in_development_home "$username" "$home" mise lock --global --platform "$platform" >&2 ||
     die "mise for $username: could not resolve and lock the tools for $platform."
   run_in_development_home "$username" "$home" mise install >&2 || die "mise for $username: tool installation failed."

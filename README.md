@@ -781,12 +781,12 @@ with known publication dates for 24 hours.
 | zoxide | `latest` | `zoxide`. |
 
 The build first runs `mise lock --global --platform` for `linux-x64` or
-`linux-arm64`. It resolves each request once, verifies the artifacts for that
-platform as described in [Download verification](#download-verification),
-and writes `~/.config/mise/mise.lock`. `mise install` then installs the
-recorded versions, URLs, and checksums. The image keeps the lockfile, owned by
-the development account. The manifest sets `lockfile = true` without locked
-mode, so later `mise install` and `mise upgrade` runs keep the lockfile
+`linux-arm64`. It resolves each request once and writes
+`~/.config/mise/mise.lock`. `mise install` then installs the locked versions.
+mise verifies the artifacts in both steps as described in
+[Integrity verification](#integrity-verification). The image keeps the
+lockfile, owned by the development account. The manifest sets
+`lockfile = true` without locked mode, so later `mise install` and `mise upgrade` runs keep the lockfile
 current. The setting also lets mise create a `mise.lock` next to a project's
 `mise.toml` when it installs that project's tools. The repository contains no
 resolved versions or digests.
@@ -891,50 +891,55 @@ you deliberately make reachable from the container, for example a trusted
 remote Engine named by `DOCKER_HOST`. Access to a Docker Engine is equivalent
 to root access on that Engine's host.
 
-### Download verification
+### Integrity verification
 
-mise performs these artifact checks. The existing Python, Node.js, and Go
-settings, the registry recipes, and the build's lockfile check enforce them.
+The [mise bootstrap](#mise-bootstrap) and APT keep their own trust models,
+which this policy does not change. The bootstrap authenticates the installer
+and the installed binary with the mise release key, and APT verifies the
+signed Ubuntu and LLVM repositories.
 
-| Tool | Integrity evidence |
+The same native policy applies to all 11 mise-managed tools. mise and the
+backend that the official registry selects verify each artifact. They decide
+which checksums, signatures, and attestations exist and apply. The manifest
+keeps the native settings below, and the build fails unless they come from the
+image's global config. Rustup checks Rust components against its channel
+manifest. For the other tools, the registry recipe and the release determine
+the checks.
+
+| Setting | Native check |
 | --- | --- |
-| mise | GPG-signed installer and the GPG-signed release SHA-256 of the installed binary. |
-| Python | python-build-standalone SHA-256 and GitHub artifact attestations, required by `python.github_attestations`. |
-| Node.js | `SHASUMS256.txt` and its OpenPGP signature, required by `node.verify` and `node.gpg_verify`. |
-| Go | SHA-256 from the official Go download index, required by `go.skip_checksum = false`. |
-| Rust | Rustup checks each component against its channel manifest. mise downloads `rustup-init` from `https://sh.rustup.rs` over HTTPS without an independent digest or signature. |
-| uv, Atuin | The release's `.sha256` file for each asset, required by the registry recipe, and GitHub artifact attestations when the release has them. |
-| lazydocker | The release's `checksums.txt`, required by the registry recipe. |
-| bat, btop, delta, zoxide | The SHA-256 that GitHub records for each release asset, when the GitHub API or mise's version service supplies it. These projects publish no checksum files, signatures, or attestations for these assets. |
+| `python.github_attestations = true` | GitHub artifact attestations for python-build-standalone releases. |
+| `node.verify = true`, `node.gpg_verify = true` | Node.js `SHASUMS256.txt` and its OpenPGP signature. |
+| `go.skip_checksum = false` | The SHA-256 from the official Go download index. |
 
-`mise lock` verifies attestations and signatures for the platform it locks
-and records each artifact's URL and checksum. `mise install` then requires
-each download to match the lockfile. After installation, the build requires an
-HTTPS URL and a SHA-256 or SHA-512 digest for every artifact except the
-Rustup-managed toolchain, recorded attestations for each Python, and a locked
-version that satisfies each request. A checksum that mise computed with
-`blake3` fails the check.
+The build requires no particular checksum algorithm or lockfile field, such
+as an artifact URL, `checksum_source`, or `provenance`, and makes no per-tool
+exceptions. It keeps verification on and leaves paranoid and locked modes at
+their defaults. `mise lock` and `mise install` print their own errors. Any
+failure, such as a checksum mismatch, a signature or attestation failure,
+verification data that mise requires but cannot find, or an unrecoverable
+network or GitHub API error, stops the build. The build does not retry, ignore
+the failure, or fall back to an unverified download.
 
-Known limitation: when a release supplies no digest, mise hashes the download
-itself and records that hash like a published one, and no mise setting
-requires a published digest. For bat, btop, delta, and zoxide, the build can
-therefore neither require nor prove that mise used GitHub's asset digest.
+Known limitations:
 
-SHA-256 checks against release metadata detect a mismatch between the
-downloaded bytes and the published digest. If someone substitutes both the
-artifact and its digest at the official source, the check can still pass.
-Signatures and attestations also tie an artifact to its publisher's key or
-build workflow.
+- When a release publishes no checksum, mise can compute one from the
+  download and record it in the lockfile. mise can then detect a changed
+  download on a later install, but the hash does not show that the publisher
+  produced the artifact.
+- A checksum from release metadata detects a mismatch between the download and
+  that metadata. Someone who replaces both at the official source can still
+  pass it. Signatures and attestations also tie an artifact to the publisher's
+  key or build workflow.
+- mise downloads `rustup-init` from `https://sh.rustup.rs` over HTTPS without
+  an independent digest or signature.
+- The build log shows mise's own lock and install output and the build's
+  installation checks. It does not claim that each artifact was authenticated
+  independently. `~/.config/mise/mise.lock` records what mise resolved.
 
-mise still contacts GitHub for releases, assets, and attestations. It answers
-some queries from its version service, `mise-versions.jdx.dev`, and otherwise
-uses the GitHub API. Unauthenticated GitHub API requests share a rate limit
-per address, so a build can still fail with HTTP 403 or 429 inside mise, for
-example behind a shared address. The build accepts no GitHub token and does
-not turn off verification to avoid limits. Build again later or from another
-network. The build depends on the publishers' availability, asset naming,
-verification data, and continued mise policy compatibility.
-[mise aqua backend](https://mise.jdx.dev/dev-tools/backends/aqua.html) · [mise Rust backend](https://github.com/jdx/mise/blob/main/src/plugins/core/rust.rs)
+The build depends on the publishers' availability, asset naming, verification
+data, and continued mise policy compatibility.
+[mise security](https://mise.jdx.dev/security.html) · [mise lockfile](https://mise.jdx.dev/dev-tools/mise-lock.html) · [mise aqua backend](https://mise.jdx.dev/dev-tools/backends/aqua.html) · [mise Rust backend](https://github.com/jdx/mise/blob/main/src/plugins/core/rust.rs)
 
 ### Network access
 
@@ -944,8 +949,9 @@ Image builds need HTTPS access through the image's trust store to:
 - `mise.jdx.dev` for the signed installer, release index, and mise archives.
 - `github.com` and GitHub's release asset hosts for mise, tool, and Python
   releases and checksums, and for the dotfiles repository.
-- `api.github.com` and `mise-versions.jdx.dev` for release metadata and
-  attestations, and the services mise uses to verify attestations.
+- `mise-versions.jdx.dev`, mise's version service, for version lists,
+  release metadata, and attestations. `api.github.com` when mise queries
+  GitHub itself, and the services mise uses to verify attestations.
 - `nodejs.org` for Node.js, `go.dev` and `dl.google.com` for Go, and
   `sh.rustup.rs` and `static.rust-lang.org` for Rust.
 - The Ubuntu archive and `apt.llvm.org` for APT packages.
@@ -953,6 +959,27 @@ Image builds need HTTPS access through the image's trust store to:
 With a custom CA, these requests use the registered bundle. The build adds no
 proxy settings. GnuPG's dirmngr ignores `http_proxy` unless configured to use
 it, so keyserver access needs a direct HTTPS connection.
+
+#### GitHub API and rate limits
+
+The project no longer looks up releases through the GitHub REST API. The mise
+bootstrap uses `mise.jdx.dev` and signed release files, and no build step
+contacts `api.github.com` itself. The build accepts no GitHub token, and mise
+runs with a cleared environment, so it receives none.
+
+mise can still use the GitHub API internally. It keeps its default
+[version service](https://mise.jdx.dev/configuration/settings.html#use_versions_host),
+which answers version, release metadata, and attestation queries from
+`mise-versions.jdx.dev` before upstream APIs. When that service cannot
+answer, mise can fall back to `api.github.com`. Downloading a release asset
+from `github.com` is not a REST API request. Unauthenticated REST API
+requests share a rate limit per address, so a build can still fail with HTTP
+403 or 429 inside mise, for example behind a shared address. Removing the
+project's own lookups reduces these requests but does not rule out such errors.
+
+These errors, like other network and verification errors, stop the build with
+mise's message. The build does not retry, pass a token, turn off verification,
+or bypass TLS to avoid them. Build again later or from another network.
 
 ### Dotfiles, build cache, and updates
 
@@ -980,9 +1007,9 @@ build may reuse versions already in the Docker cache. Changes to the tool
 manifest or `scripts/setup.sh` rerun the tool layers. Use `--no-cache` to
 rerun every layer and `--pull` to also check for a newer base. Fresh layers
 log the architecture, the selected mise release with its checksum source and
-signed digest, each tool's version, request, path, and integrity evidence,
-and the mise policy checks. A cache hit can reuse the results without
-replaying the install logs.
+signed digest, the output of `mise lock` and `mise install`, each tool's
+version, request, and path, and the mise policy checks. A cache hit can reuse
+the results without replaying the install logs.
 
 ```bash
 ./scripts/docker-env.sh docker build
@@ -1036,11 +1063,14 @@ removed. Legacy images may contain credentials from their original build flow.
 Run `./tests/run.sh` with Bash, ShellCheck, shfmt, Hadolint, actionlint, jq,
 and Python 3.11 or later already available. It checks shell syntax, lint and
 formatting, the Dockerfile, the Actions workflow, APT package manifests, and
-the presence of required files, including the mise manifest. It also runs
-offline fixture tests for the mise bootstrap's key, signature, installer, and
-digest checks, the tool, lockfile, and integrity policy, installed paths and
-default selections, and the config and lockfile state checks. The fixtures
-replace network, GnuPG, installer, and mise commands with shell functions.
+the presence of required files, including the mise manifest, and that the
+build makes no GitHub API requests of its own, uses no GitHub token, and keeps
+mise's default version service. It also runs offline fixture tests for the
+mise bootstrap's key, signature, installer, and digest checks, the native
+verification settings, failures of `mise lock` and `mise install`, the tool
+and lockfile checks, installed paths and default selections, and the config
+and lockfile state checks. The fixtures replace network, GnuPG, installer, and
+mise commands with shell functions.
 It fails on missing tools and runs without network access, Docker, or code
 changes. GitHub Actions prepares pinned validators on its ephemeral hosted
 runner and invokes the same script for pull requests, main pushes, and manual
@@ -1055,6 +1085,7 @@ checks leave the configuration commands, Colima lifecycle and resource
 changes, Docker builds, keyserver and custom CA access, the mise installer,
 dotfiles and tool installers, interactive Zsh, and SSH sessions unexercised.
 On all four Ubuntu and architecture combinations, actual downloads and
-installation, signature and digest verification, tool activation and runtime
-compatibility, non-interactive SSH with `mise exec`, Docker cache behavior,
-image size, and setup time require separate runtime verification.
+installation, the mise bootstrap's signature and digest checks, mise's native
+verification results, tool activation and runtime compatibility,
+non-interactive SSH with `mise exec`, Docker cache behavior, image size, and
+setup time require separate runtime verification.
