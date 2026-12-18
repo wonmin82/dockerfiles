@@ -712,10 +712,12 @@ Common LLVM commands have unversioned links in `/usr/local/bin`. The distro
 continues to manage `cc`, `c++`, and `ld`.
 
 APT keeps the system packages, including `/usr/bin/python3`, `python3-dev`,
-`python3-venv`, Git, less, and the GNU and LLVM toolchains. The APT manifest
-no longer lists `bat`, `btop`, `git-delta`, or `zoxide` because mise installs
-those tools. APT can still install them as dependencies or recommends of other
-packages, and the build leaves such packages in place.
+`python3-venv`, Git, less, and the GNU and LLVM toolchains. `man-db` and the
+GNU Info reader `info` read manual pages and Info documents. The manifest does
+not add the full `texinfo` toolchain. The APT manifest no longer lists `bat`,
+`btop`, `git-delta`, or `zoxide` because mise installs those tools. APT can
+still install them as dependencies or recommends of other packages, and the
+build leaves such packages in place.
 
 ### mise bootstrap
 

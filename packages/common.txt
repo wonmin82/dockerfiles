@@ -23,6 +23,7 @@ git-doc
 git-email
 graphviz
 htop
+info
 iproute2
 jq
 less

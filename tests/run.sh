@@ -68,6 +68,12 @@ if grep -Fxn -e bat -e btop -e git-delta -e zoxide packages/common.txt; then
   printf 'packages/common.txt must not list tools that mise installs.\n' >&2
   exit 1
 fi
+# man-db and the GNU Info reader read documentation without the texinfo toolchain.
+if ! grep -Fxq man-db packages/common.txt || ! grep -Fxq info packages/common.txt ||
+  grep -Fxn texinfo packages/common.txt; then
+  printf 'packages/common.txt must list man-db and info without texinfo.\n' >&2
+  exit 1
+fi
 
 printf 'Checking the GitHub API and token policy\n'
 # The build makes no GitHub REST API requests of its own, accepts no GitHub
