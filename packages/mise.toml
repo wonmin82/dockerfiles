@@ -1,11 +1,19 @@
 [tools]
-python = "latest"
-rust = { version = "latest", profile = "default", components = ["rust-analyzer", "rust-src", "llvm-tools"] }
+atuin = "latest"
+bat = "latest"
+btop = "latest"
+delta = "latest"
 go = "latest"
+lazydocker = "latest"
 node = "lts"
+python = ["latest", "3.14"]
+rust = { version = "stable", profile = "default", components = ["rust-analyzer", "rust-src", "llvm-tools"] }
+uv = "latest"
+zoxide = "latest"
 
 [settings]
 auto_install = false
+lockfile = true
 idiomatic_version_file_enable_tools = [
     "python",
     "rust",

@@ -2,8 +2,9 @@
 
 Build a full Ubuntu workstation in Docker and work in it over SSH. The image
 includes the GNU C, C++, and Fortran toolchains, Boost, LLVM, Git, Zsh, Vim,
-tmux, and development documentation. Each Ubuntu and architecture pair has its
-own image tag and container. Container data survives restarts.
+tmux, and development documentation, plus language SDKs and command-line tools
+managed by [mise](https://mise.jdx.dev/). Each Ubuntu and architecture pair
+has its own image tag and container. Container data survives restarts.
 
 ## Requirements and supported targets
 
@@ -282,7 +283,7 @@ public and private bundle. The digest first affects this layer, after
 prerequisites and before LLVM. Identical file bytes can reuse the cache even
 at a different path. Adding, changing or removing the CA selection changes
 the registration layer and its downstream dependencies. A dotfiles-only
-revision change can reuse the CA and SDK layers. Cache reuse depends on other
+revision change can reuse the CA, mise and tool layers. Cache reuse depends on other
 build inputs and available layers. `--pull` and `--no-cache` work as before.
 The CLI checks the certificate dates on every CA-enabled build, including
 when Docker can reuse the registration layer.
@@ -309,8 +310,11 @@ resources separately when retiring a CA.
 #### Tool and SDK trust
 
 APT/aptitude, curl, Git, wget, Go, mise, Rustup and Cargo use system trust
-through their Ubuntu or upstream TLS implementations. Atuin's native TLS
-also uses the OpenSSL trust paths. The following variables are available
+through their Ubuntu or upstream TLS implementations. GnuPG's keyserver
+client, dirmngr, reads the system bundle `/etc/ssl/certs/ca-certificates.crt`,
+which includes registered custom CAs, when the build retrieves the mise
+release key. Atuin's native TLS also uses the OpenSSL trust paths. The
+following variables are available
 only for CA-enabled images in SDK and dotfiles provisioning, managed shells,
 and both interactive and non-interactive SSH sessions. Child processes,
 including new tmux servers, subshells and `mise exec`, inherit them. Attach
@@ -342,8 +346,9 @@ container, so its environment can differ from the image currently tagged.
 Host Git access to resolve the dotfiles revision, Dockerfile frontend
 retrieval, base image pulls, the APT bootstrap and prerequisites all need
 working trust independently. Registration changes trust inside the image
-for subsequent steps only. Host trust, Docker Engine trust, and the Colima
-VM are managed separately.
+for subsequent steps only, which include the mise bootstrap, keyserver access,
+and every mise download. Host trust, Docker Engine trust, and the Colima VM
+are managed separately.
 
 When using `docker build` directly, a CA-enabled request needs both
 `--secret "id=custom_ca,src=/path/to/ca.pem"` and
@@ -706,58 +711,105 @@ The manifest follows the published set with that approved adjustment.
 Common LLVM commands have unversioned links in `/usr/local/bin`. The distro
 continues to manage `cc`, `c++`, and `ld`.
 
-The CLI tool layer uses GitHub's official Latest Release API for mise, uv, and
-Atuin. It selects the exact stable GNU/Linux asset for AMD64 or ARM64 and
-verifies its SHA-256 digest against the official release metadata before
-installation in `/usr/local/bin`. Both `uv` and `uvx` come from the same archive.
-Invalid release metadata, rate limits, download or verification failures,
-and installation errors fail the build. Atuin login, import, and
-synchronization remain explicit user actions.
+APT keeps the system packages, including `/usr/bin/python3`, `python3-dev`,
+`python3-venv`, Git, less, and the GNU and LLVM toolchains. `man-db` and the
+GNU Info reader `info` read manual pages and Info documents. The manifest does
+not add the full `texinfo` toolchain. The APT manifest no longer lists `bat`,
+`btop`, `git-delta`, or `zoxide` because mise installs those tools. APT can
+still install them as dependencies or recommends of other packages, and the
+build leaves such packages in place.
 
-### Language SDKs
+### mise bootstrap
 
-The image installs [the SDK manifest](packages/mise.toml) as
-`~/.config/mise/config.toml` for the selected development account. Ubuntu 24.04
-and 26.04 on AMD64 and ARM64 use the same selectors. Resolved versions can
-vary with build time and platform artifact availability.
+The system tool layer installs only mise, as root-owned `/usr/local/bin/mise`,
+with the
+[official signed installer](https://mise.jdx.dev/installing-mise.html#verify-the-install-script).
+It needs no GitHub token and accepts none through build arguments, secrets,
+or the environment. In a temporary GnuPG home and work directory, the build:
 
-The SDK layer selects the newest version eligible under mise's native
-Stable/LTS and release-age rules. The current mise default can defer
-selection of releases with known publication dates for 24 hours.
+1. Retrieves the mise release key from `hkps://keys.openpgp.org` and accepts
+   only the primary key `24853EC9F655CE80B48E6C3A8B81C9D17413A06D`. The key
+   itself is not stored in the repository.
+2. Downloads `https://mise.jdx.dev/install.sh.sig` and reads GnuPG's
+   machine-readable status. It requires exactly one good and valid signature
+   by that primary key or one of its valid signing subkeys. Bad, expired,
+   revoked, or unknown signatures and other signers stop the build.
+3. Runs only the authenticated script, with its defaults and
+   `MISE_INSTALL_PATH=/usr/local/bin/mise`. The installer selects the newest
+   stable release that is at least 24 hours old, downloads it from
+   `mise.jdx.dev` or GitHub Releases, and checks the archive's SHA-256. For
+   the release it was published with, it uses checksums embedded in the signed
+   script. For any other release, such as the previous one during a new
+   release's first day, it reads `SHASUMS256.txt` from GitHub Releases
+   without authenticating it.
+4. Downloads the `SHASUMS256.asc` of the release that the installer reports,
+   verifies its signature with the same key, and requires the installed binary
+   to match the signed SHA-256 of the `linux-x64` or `linux-arm64` release
+   binary before running it. It also checks root ownership and mode 0755, and
+   then that the binary reports the same release and platform.
+
+The build log names the selected release, the installer's checksum source,
+and the signed digest. Temporary files and GnuPG state are removed after
+success or failure. Key, download, signature, installer, and digest failures
+stop the build without project retries, unsigned installs, or older-release
+fallbacks. Rebuild the image to update mise.
+
+### mise-managed tools
+
+The image installs [the tool manifest](packages/mise.toml) as
+`~/.config/mise/config.toml` for the selected development account, and mise
+installs every tool under that account's home. The manifest uses the official
+registry's short names, so the registry, not this project, chooses each tool's
+backend. Ubuntu 24.04 and 26.04 on AMD64 and ARM64 use the same requests.
+Resolved versions vary with build time and platform artifact availability.
+
+`latest` and `lts` select the newest version eligible under mise's native
+Stable/LTS and release-age rules. The current mise default can defer releases
+with known publication dates for 24 hours.
 [mise minimum release age](https://mise.jdx.dev/security.html#minimum-release-age)
 
-| SDK | Selector and included tools |
-| --- | --- |
-| Python | Latest stable ordinary CPython with a precompiled build for the platform. Includes `python`, `python3`, pip, venv, the standard library, and headers. mise verifies GitHub artifact attestations. Source builds, PyPy, and free-threaded builds are excluded from the default. |
-| Rust | Latest numbered stable toolchain. The default profile provides `rustc`, Cargo, `rust-std`, `rustdoc`, docs, rustfmt, and Clippy. Adds `rust-analyzer`, `rust-src`, and `llvm-tools` for the native host target. Rustup and Cargo use `~/.rustup` and `~/.cargo`. The SDK uses its own LLVM tooling. Missing required components fail installation. |
-| Go | Latest stable official Go SDK with `go`, `gofmt`, the standard library, and bundled tools. mise verifies SHA-256 and sets `GOROOT` and per-SDK `GOBIN` by default while dotfiles supply `GOPATH` and its usual PATH entries. `GOTOOLCHAIN=local` in the mise environment disables Go's automatic toolchain switching and downloads. |
-| Node.js | mise's native `lts` alias selects the official precompiled Node.js binary with npm and npx. Corepack is available when bundled upstream. mise verifies the SHA-256 checksum and the OpenPGP signature on the checksum file. The alias can lag the official Active LTS transition. Source builds and extra global package managers are excluded. |
+| Tool | Request | Included commands and notes |
+| --- | --- | --- |
+| Python | `latest`, `3.14` | Two precompiled CPython versions: the newest stable release, which is the default, and the newest 3.14 release. Both requests share one installation when they select the same release. Each includes `python`, `python3`, pip, venv, the standard library, and headers. Source builds, PyPy, and free-threaded builds are excluded. |
+| Rust | `stable` | Rustup's stable channel, which `mise upgrade` updates in place. The build log records the `rustc` version. The default profile provides `rustc`, Cargo, `rust-std`, `rustdoc`, docs, rustfmt, and Clippy. Adds `rust-analyzer`, `rust-src`, and `llvm-tools` for the native host target. Rustup and Cargo use `~/.rustup` and `~/.cargo`. The SDK uses its own LLVM tooling. |
+| Go | `latest` | The official Go SDK with `go`, `gofmt`, the standard library, and bundled tools. mise sets `GOROOT` and per-SDK `GOBIN` while dotfiles supply `GOPATH` and its usual PATH entries. `GOTOOLCHAIN=local` in the mise environment disables Go's automatic toolchain switching and downloads. |
+| Node.js | `lts` | mise's native `lts` alias selects the official precompiled Node.js binary with npm and npx. Corepack is available when bundled upstream. The alias can lag the official Active LTS transition. |
+| Atuin | `latest` | `atuin`. Login, import, and synchronization remain explicit user actions. |
+| bat | `latest` | `bat` with its built-in syntaxes and themes. |
+| btop | `latest` | `btop`. The release's themes stay in its installation directory. |
+| delta | `latest` | `delta`. The dotfiles Git configuration uses it as the pager when it is on `PATH`. |
+| lazydocker | `latest` | `lazydocker`. See [lazydocker](#lazydocker). |
+| uv | `latest` | `uv` and `uvx` from the same release. |
+| zoxide | `latest` | `zoxide`. |
 
-The baseline includes only the four SDKs and their bundled tools and libraries.
+The build first runs `mise lock --global --platform` for `linux-x64` or
+`linux-arm64`. It resolves each request once and writes
+`~/.config/mise/mise.lock`. `mise install` then installs the locked versions.
+mise verifies the artifacts in both steps as described in
+[Integrity verification](#integrity-verification). The image keeps the
+lockfile, owned by the development account. The manifest sets
+`lockfile = true` without locked mode, so later `mise install` and `mise upgrade` runs keep the lockfile
+current. The setting also lets mise create a `mise.lock` next to a project's
+`mise.toml` when it installs that project's tools. The repository contains no
+resolved versions or digests.
 
 Ubuntu still provides `/usr/bin/python3`, `python3-dev`, and `python3-venv` for
-system use. The activated environment selects the development Python. Variables
-computed before activation can still refer to the system Python. uv and uvx
-manage project dependencies and virtual environments, and uv can select its
-own interpreter. These commands explicitly select the Python from mise.
-
-```bash
-uv venv --python "$(mise which python)" --no-python-downloads
-UV_PYTHON="$(mise which python)" uv sync --no-python-downloads
-```
-
-Interactive Zsh uses the activation from dotfiles. Use `mise exec` for
-non-interactive commands under the development account with its own home.
+system use. The activated environment selects the development Python.
+Variables computed before activation can still refer to the system Python.
+Select the Python version for a command, a project, or uv explicitly:
 
 ```bash
 mise exec -- python --version
-mise exec -- rustc --version
-mise exec -- cargo --version
-mise exec -- go version
-mise exec -- node --version
-mise exec -- npm --version
-ssh developer@host 'mise exec -- python --version'
+mise exec python@3.14 -- python --version
+mise use python@3.14
+uv venv --python "$(mise which python)" --no-python-downloads
+uv venv --python "$(mise which python --tool python@3.14)" --no-python-downloads
+UV_PYTHON="$(mise which python)" uv sync --no-python-downloads
 ```
+
+`mise use python@3.14` writes the request to the current project's
+`mise.toml`. uv and uvx manage project dependencies and virtual environments,
+and uv can select its own interpreter unless a command names one as above.
 
 Project requests override image defaults per tool, with the nearest project
 configuration taking precedence among project directories. Use `mise.toml`,
@@ -775,37 +827,185 @@ of Rustup's own file lookup. Enabling the Rust version files lets mise pick up
 the project's Rust request. Check the selection with
 `mise exec -- rustup show active-toolchain`.
 
-Startup, SSH login, shell activation, and directory changes leave SDK installs
-and updates to the user. Run `mise install` explicitly for missing SDKs,
+Startup, SSH login, shell activation, and directory changes leave installs and
+updates to the user. Run `mise install` explicitly for missing tools,
 `mise use` to change a request, or `mise upgrade` to update installed versions
-within the configured selectors. User changes, native installation state,
-shims, and any mise lockfiles stay in the container.
+within the configured requests and refresh the lockfile. User changes, native
+installation state, shims, and lockfiles stay in the container.
 
-Use these commands to check installed CLI and SDK versions and current SDK requests.
+Use these commands to check installed versions and current requests.
 
 ```bash
 mise --version
-uv --version
-uvx --version
-atuin --version
 mise ls --installed
 mise ls --current
+mise exec -- uv --version
+mise exec -- uvx --version
+mise exec -- atuin --version
 ```
 
-### Download verification
+### Shells and non-interactive SSH
 
-Dynamic SHA-256 checks trust the official GitHub release metadata. They detect
-a mismatch between the downloaded bytes and the published digest. If someone
-substitutes both the artifact and its digest at the official source, the check
-can still pass. An independently retained trusted hash would detect that
-change.
+Interactive Zsh activates mise through dotfiles. mise adds the active tool
+directories during activation, so dotfiles find the tools at startup and set
+up Atuin history, zoxide's `z` and `zi`, uv and uvx completions, and the bat
+aliases, preferring `bat` to Ubuntu's `batcat`. Git uses delta as its pager
+when delta is on `PATH` and falls back to `less` otherwise.
 
-On Linux, mise's native Rust backend downloads and runs the bootstrap script
-from `https://sh.rustup.rs` over HTTPS. mise supplies no independent bootstrap
-digest or signature check. After bootstrapping, Rustup performs its native
-distribution checksum checks when installing the toolchain and components.
+Dotfiles also adds the documentation and completion directories of the active
+mise tools when an installation contains them: manual pages from `share/man`
+or `man`, GNU Info documents from `share/info` or `info`, and Zsh completions
+from `share/zsh/site-functions`, `share/zsh/vendor-completions`, or
+`completions`. The `MANPATH` and `INFOPATH` entries go after your existing
+entries and before a trailing empty element, so the system's default search
+still follows. When a project or version change activates or deactivates a
+tool, dotfiles updates its entries at the next prompt and removes only the
+ones it added. Existing completions, including those mise registers itself,
+take precedence, and a command that runs through a mise shim gets manual and
+Info paths but no package completion. `mise-status` shows the state, and
+`refresh-mise` queries mise again after a change that the shell cannot
+detect. See the
+[dotfiles mise integration](https://github.com/wonmin82/dotfiles/blob/main/zsh/README.md#mise-integration).
+
+A tool's manual pages, Info documents, and completions are available only
+when its release puts them in those directories. A release archive may ship
+none or keep them elsewhere, so `man TOOL` can still find no page. Use
+`man -w TOOL` to check and the command's `--help` otherwise. The image adds no
+activation script, `MANPATH` or `INFOPATH` setting, or copied, downloaded, or
+linked resources of its own. Non-interactive SSH commands get none of these
+paths.
+
+Non-interactive SSH commands keep the system `PATH` and do not activate mise.
+Run mise-managed tools through `mise exec`, for example in the default ARM64
+environment:
+
+```bash
+ssh -p 11022 developer@127.0.0.1 'mise exec -- uv --version'
+ssh -p 11022 developer@127.0.0.1 'mise exec -- python --version'
+ssh -p 11022 developer@127.0.0.1 'mise exec -- delta --version'
+```
+
+Earlier images installed `batcat`, `btop`, `delta`, and `zoxide` with APT and
+`atuin`, `uv`, and `uvx` in `/usr/local/bin`, so commands such as
+`ssh host 'uv --version'` worked without mise. They now need `mise exec --`,
+as do scripts, editors, and remote tools that run them over non-interactive
+SSH. The image does not add user directories to the SSH `PATH`, install
+system-wide links or wrappers, or activate mise in every shell.
+
+btop loads bundled themes from `../share/btop/themes` next to its binary or
+from the system theme directories. Its release archive keeps them in
+`btop/themes`, so btop starts with its built-in default theme. Use a bundled
+theme with `btop --themes-dir "$(mise where btop)/btop/themes"` or copy it to
+`~/.config/btop/themes`.
+
+During the build, `/usr/local/bin/mise` is on the dotfiles installer's
+`PATH`, but mise is not activated there, so the mise-managed tools, including
+Atuin, are not. The installer therefore cannot check the Atuin version. With
+no `atuin` executable and no existing configuration, the
+[dotfiles Atuin rules](https://github.com/wonmin82/dotfiles/blob/main/README.md#file-policy)
+place the configuration at `~/.config/atuin/config.toml`. Under the same
+rules, Atuin 18.24 and later read that file while `ATUIN_HOME` is unset and
+`~/.atuin/config.toml` does not exist. The build does not activate mise for
+the installer.
+
+### lazydocker
+
+The image installs lazydocker only. It adds no Docker CLI, Docker Engine,
+Docker socket mount, Docker-in-Docker, or container privileges, so lazydocker
+has no Engine to manage by default. It works only with a Docker Engine that
+you deliberately make reachable from the container, for example a trusted
+remote Engine named by `DOCKER_HOST`. Access to a Docker Engine is equivalent
+to root access on that Engine's host.
+
+### Integrity verification
+
+The [mise bootstrap](#mise-bootstrap) and APT keep their own trust models,
+which this policy does not change. The bootstrap authenticates the installer
+and the installed binary with the mise release key, and APT verifies the
+signed Ubuntu and LLVM repositories.
+
+The same native policy applies to all 11 mise-managed tools. mise and the
+backend that the official registry selects verify each artifact. They decide
+which checksums, signatures, and attestations exist and apply. The manifest
+keeps the native settings below, and the build fails unless they come from the
+image's global config. Rustup checks Rust components against its channel
+manifest. For the other tools, the registry recipe and the release determine
+the checks.
+
+| Setting | Native check |
+| --- | --- |
+| `python.github_attestations = true` | GitHub artifact attestations for python-build-standalone releases. |
+| `node.verify = true`, `node.gpg_verify = true` | Node.js `SHASUMS256.txt` and its OpenPGP signature. |
+| `go.skip_checksum = false` | The SHA-256 from the official Go download index. |
+
+The build requires no particular checksum algorithm or lockfile field, such
+as an artifact URL, `checksum_source`, or `provenance`, and makes no per-tool
+exceptions. It keeps verification on and leaves paranoid and locked modes at
+their defaults. `mise lock` and `mise install` print their own errors. Any
+failure, such as a checksum mismatch, a signature or attestation failure,
+verification data that mise requires but cannot find, or an unrecoverable
+network or GitHub API error, stops the build. The build does not retry, ignore
+the failure, or fall back to an unverified download.
+
+Known limitations:
+
+- When a release publishes no checksum, mise can compute one from the
+  download and record it in the lockfile. mise can then detect a changed
+  download on a later install, but the hash does not show that the publisher
+  produced the artifact.
+- A checksum from release metadata detects a mismatch between the download and
+  that metadata. Someone who replaces both at the official source can still
+  pass it. Signatures and attestations also tie an artifact to the publisher's
+  key or build workflow.
+- mise downloads `rustup-init` from `https://sh.rustup.rs` over HTTPS without
+  an independent digest or signature.
+- The build log shows mise's own lock and install output and the build's
+  installation checks. It does not claim that each artifact was authenticated
+  independently. `~/.config/mise/mise.lock` records what mise resolved.
+
 The build depends on the publishers' availability, asset naming, verification
-data, and continued mise policy compatibility. [mise Rust backend](https://github.com/jdx/mise/blob/main/src/plugins/core/rust.rs)
+data, and continued mise policy compatibility.
+[mise security](https://mise.jdx.dev/security.html) · [mise lockfile](https://mise.jdx.dev/dev-tools/mise-lock.html) · [mise aqua backend](https://mise.jdx.dev/dev-tools/backends/aqua.html) · [mise Rust backend](https://github.com/jdx/mise/blob/main/src/plugins/core/rust.rs)
+
+### Network access
+
+Image builds need HTTPS access through the image's trust store to:
+
+- `keys.openpgp.org` for the mise release key, over HKPS on port 443.
+- `mise.jdx.dev` for the signed installer, release index, and mise archives.
+- `github.com` and GitHub's release asset hosts for mise, tool, and Python
+  releases and checksums, and for the dotfiles repository.
+- `mise-versions.jdx.dev`, mise's version service, for version lists,
+  release metadata, and attestations. `api.github.com` when mise queries
+  GitHub itself, and the services mise uses to verify attestations.
+- `nodejs.org` for Node.js, `go.dev` and `dl.google.com` for Go, and
+  `sh.rustup.rs` and `static.rust-lang.org` for Rust.
+- The Ubuntu archive and `apt.llvm.org` for APT packages.
+
+With a custom CA, these requests use the registered bundle. The build adds no
+proxy settings. GnuPG's dirmngr ignores `http_proxy` unless configured to use
+it, so keyserver access needs a direct HTTPS connection.
+
+#### GitHub API and rate limits
+
+The project no longer looks up releases through the GitHub REST API. The mise
+bootstrap uses `mise.jdx.dev` and signed release files, and no build step
+contacts `api.github.com` itself. The build accepts no GitHub token, and mise
+runs with a cleared environment, so it receives none.
+
+mise can still use the GitHub API internally. It keeps its default
+[version service](https://mise.jdx.dev/configuration/settings.html#use_versions_host),
+which answers version, release metadata, and attestation queries from
+`mise-versions.jdx.dev` before upstream APIs. When that service cannot
+answer, mise can fall back to `api.github.com`. Downloading a release asset
+from `github.com` is not a REST API request. Unauthenticated REST API
+requests share a rate limit per address, so a build can still fail with HTTP
+403 or 429 inside mise, for example behind a shared address. Removing the
+project's own lookups reduces these requests but does not rule out such errors.
+
+These errors, like other network and verification errors, stop the build with
+mise's message. The build does not retry, pass a token, turn off verification,
+or bypass TLS to avoid them. Build again later or from another network.
 
 ### Dotfiles, build cache, and updates
 
@@ -815,25 +1015,37 @@ system installer runs as root. The Ubuntu user, Vim, and Zsh installers run
 with the selected account's UID, GID, and home. The checkout stays at
 `/opt/dotfiles`. Run `install-plugins && exec zsh` to initialize Antidote plugins.
 The dotfiles SHA does not pin those plugin revisions. The standard build
-can reuse earlier CLI and SDK layers when the dotfiles revision changes.
-The SDK layer checks the effective mise policy, user-owned installation paths,
-and required SDK executables, Python modules and headers, and Rust components.
-The build compares the config's identity, path, contents, ownership and
-permissions before and after dotfiles installation. It then rechecks the
-mise policy and active SDKs.
+can reuse earlier mise and tool layers when the dotfiles revision changes.
 
-Latest releases are resolved when the corresponding installation layers run.
-An ordinary build may reuse versions already in the Docker cache. Use
-`--no-cache` to rerun the layers and `--pull` to also check for a newer base.
-Fresh layers log the architecture, selected CLI tags, assets, digests and
-verification results, installed CLI and SDK versions, and mise policy checks.
-A cache hit can reuse the results without replaying the install logs.
+The tool layer checks the effective mise policy, the global config and
+lockfile, each request's locked and installed version, user-owned installation
+paths and executables, default selections, Python modules and headers, Rust
+components and the stable toolchain, the Go environment, `uv` and `uvx`, and
+bat and btop resources. The checks run mise offline with automatic
+installation disabled and use the lockfile's resolution, so they never resolve
+`latest` again or install anything. They fail if the config or lockfile
+changes. The dotfiles layer compares the config's and lockfile's identity,
+path, contents, ownership, and permissions before and after installation,
+then repeats every tool check.
+
+Latest releases are resolved when the corresponding layers run. An ordinary
+build may reuse versions already in the Docker cache. Changes to the tool
+manifest or `scripts/setup.sh` rerun the tool layers. Use `--no-cache` to
+rerun every layer and `--pull` to also check for a newer base. Fresh layers
+log the architecture, the selected mise release with its checksum source and
+signed digest, the output of `mise lock` and `mise install`, each tool's
+version, request, and path, and the mise policy checks. A cache hit can reuse
+the results without replaying the install logs.
 
 ```bash
 ./scripts/docker-env.sh docker build
 ./scripts/docker-env.sh docker build --no-cache
 ./scripts/docker-env.sh docker build --pull --no-cache
 ```
+
+Rebuild the image to update mise itself. In a running container,
+`mise upgrade` updates the tools within their requests and refreshes the
+lockfile.
 
 A rebuilt tag leaves an existing container on its original image ID. After
 backing up or pushing your work, replace the container to use the new image:
@@ -874,10 +1086,17 @@ removed. Legacy images may contain credentials from their original build flow.
 
 ## Static verification and host preservation
 
-Run `./tests/run.sh` with Bash, ShellCheck, shfmt, Hadolint, and actionlint
-already available. It checks shell syntax, lint and formatting, the Dockerfile,
-the Actions workflow, APT package manifests, and the presence of required
-files, including the mise manifest.
+Run `./tests/run.sh` with Bash, ShellCheck, shfmt, Hadolint, actionlint, jq,
+and Python 3.11 or later already available. It checks shell syntax, lint and
+formatting, the Dockerfile, the Actions workflow, APT package manifests, and
+the presence of required files, including the mise manifest, and that the
+build makes no GitHub API requests of its own, uses no GitHub token, and keeps
+mise's default version service. It also runs offline fixture tests for the
+mise bootstrap's key, signature, installer, and digest checks, the native
+verification settings, failures of `mise lock` and `mise install`, the tool
+and lockfile checks, installed paths and default selections, and the config
+and lockfile state checks. The fixtures replace network, GnuPG, installer, and
+mise commands with shell functions.
 It fails on missing tools and runs without network access, Docker, or code
 changes. GitHub Actions prepares pinned validators on its ephemeral hosted
 runner and invokes the same script for pull requests, main pushes, and manual
@@ -889,8 +1108,11 @@ use a Colima VM operation, Docker build, image pull, or container run as a
 verification workaround.
 Run available static checks locally and use CI for the full suite. Static
 checks leave the configuration commands, Colima lifecycle and resource
-changes, Docker builds, dotfiles and SDK installers, and SSH sessions
-unexercised. On all four Ubuntu and architecture combinations, actual
-downloads and installation, SDK activation and runtime compatibility, Docker
-cache behavior, image size, and setup time require separate runtime
-verification.
+changes, Docker builds, keyserver and custom CA access, the mise installer,
+dotfiles and tool installers, interactive Zsh, and SSH sessions unexercised.
+On all four Ubuntu and architecture combinations, actual downloads and
+installation, the mise bootstrap's signature and digest checks, mise's native
+verification results, tool activation and runtime compatibility, interactive
+Zsh with the dotfiles manual, Info, and completion paths, non-interactive SSH
+with `mise exec`, Docker cache behavior, image size, and setup time require
+separate runtime verification.
