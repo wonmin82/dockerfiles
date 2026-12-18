@@ -852,6 +852,29 @@ up Atuin history, zoxide's `z` and `zi`, uv and uvx completions, and the bat
 aliases, preferring `bat` to Ubuntu's `batcat`. Git uses delta as its pager
 when delta is on `PATH` and falls back to `less` otherwise.
 
+Dotfiles also adds the documentation and completion directories of the active
+mise tools when an installation contains them: manual pages from `share/man`
+or `man`, GNU Info documents from `share/info` or `info`, and Zsh completions
+from `share/zsh/site-functions`, `share/zsh/vendor-completions`, or
+`completions`. The `MANPATH` and `INFOPATH` entries go after your existing
+entries and before a trailing empty element, so the system's default search
+still follows. When a project or version change activates or deactivates a
+tool, dotfiles updates its entries at the next prompt and removes only the
+ones it added. Existing completions, including those mise registers itself,
+take precedence, and a command that runs through a mise shim gets manual and
+Info paths but no package completion. `mise-status` shows the state, and
+`refresh-mise` queries mise again after a change that the shell cannot
+detect. See the
+[dotfiles mise integration](https://github.com/wonmin82/dotfiles/blob/main/zsh/README.md#mise-integration).
+
+A tool's manual pages, Info documents, and completions are available only
+when its release puts them in those directories. A release archive may ship
+none or keep them elsewhere, so `man TOOL` can still find no page. Use
+`man -w TOOL` to check and the command's `--help` otherwise. The image adds no
+activation script, `MANPATH` or `INFOPATH` setting, or copied, downloaded, or
+linked resources of its own. Non-interactive SSH commands get none of these
+paths.
+
 Non-interactive SSH commands keep the system `PATH` and do not activate mise.
 Run mise-managed tools through `mise exec`, for example in the default ARM64
 environment:
@@ -869,20 +892,21 @@ as do scripts, editors, and remote tools that run them over non-interactive
 SSH. The image does not add user directories to the SSH `PATH`, install
 system-wide links or wrappers, or activate mise in every shell.
 
-mise does not add these tools' manual pages to `MANPATH`, and the dotfiles
-`MANPATH` policy is unchanged. `man bat`, `man btop`, `man delta`, and
-`man zoxide` find no pages unless APT installed the package for another
-reason. Use each command's `--help` instead.
-
 btop loads bundled themes from `../share/btop/themes` next to its binary or
 from the system theme directories. Its release archive keeps them in
 `btop/themes`, so btop starts with its built-in default theme. Use a bundled
 theme with `btop --themes-dir "$(mise where btop)/btop/themes"` or copy it to
 `~/.config/btop/themes`.
 
-The dotfiles installer runs without mise on its `PATH`, so it cannot check the
-Atuin version during the build and places the Atuin configuration at
-`~/.config/atuin/config.toml`.
+During the build, `/usr/local/bin/mise` is on the dotfiles installer's
+`PATH`, but mise is not activated there, so the mise-managed tools, including
+Atuin, are not. The installer therefore cannot check the Atuin version. With
+no `atuin` executable and no existing configuration, the
+[dotfiles Atuin rules](https://github.com/wonmin82/dotfiles/blob/main/README.md#file-policy)
+place the configuration at `~/.config/atuin/config.toml`. Under the same
+rules, Atuin 18.24 and later read that file while `ATUIN_HOME` is unset and
+`~/.atuin/config.toml` does not exist. The build does not activate mise for
+the installer.
 
 ### lazydocker
 
@@ -1088,6 +1112,7 @@ changes, Docker builds, keyserver and custom CA access, the mise installer,
 dotfiles and tool installers, interactive Zsh, and SSH sessions unexercised.
 On all four Ubuntu and architecture combinations, actual downloads and
 installation, the mise bootstrap's signature and digest checks, mise's native
-verification results, tool activation and runtime compatibility,
-non-interactive SSH with `mise exec`, Docker cache behavior, image size, and
-setup time require separate runtime verification.
+verification results, tool activation and runtime compatibility, interactive
+Zsh with the dotfiles manual, Info, and completion paths, non-interactive SSH
+with `mise exec`, Docker cache behavior, image size, and setup time require
+separate runtime verification.
