@@ -283,9 +283,13 @@ bootstrap_mise() (
 )
 
 setup_tools() {
-  local arch=$1 actual
+  local arch=$1 actual executable
   actual=$(dpkg --print-architecture) || die 'mise bootstrap: could not read the image architecture.'
   [[ $actual == "$arch" ]] || die "mise bootstrap: target architecture $arch differs from the image architecture $actual."
+  for executable in /usr/bin/mc /usr/bin/perl; do
+    [[ -f $executable && -x $executable ]] || die "Expected an executable at $executable."
+    "$executable" --version || die "$executable --version failed."
+  done
   bootstrap_mise "$arch" /usr/local/bin/mise
 }
 
@@ -393,9 +397,10 @@ mise_tool_rows() {
   jq -nr --argjson documents "$documents" --argjson installed "$installed" \
     --arg config "$home/.config/mise/config.toml" --arg installs "$home/.local/share/mise/installs" '
     def expected: {
-      atuin: ["latest"], bat: ["latest"], btop: ["latest"], delta: ["latest"], go: ["latest"],
+      atuin: ["latest"], bat: ["latest"], btop: ["latest"], delta: ["latest"],
+      eza: ["latest"], fd: ["latest"], fzf: ["latest"], "github-cli": ["latest"], go: ["latest"],
       lazydocker: ["latest"], node: ["lts"], python: ["latest", "3.14"], rust: ["stable"],
-      uv: ["latest"], zoxide: ["latest"]
+      uv: ["latest"], vivid: ["latest"], zoxide: ["latest"]
     };
     def requests:
       if type == "array" then map(if type == "object" then .version else . end)
@@ -499,10 +504,17 @@ verify_user_executable() {
   printf '%s\n' "$resolved"
 }
 
-# Succeed when the first line on stdin names version $1. Ignore terminal
-# colors, a leading v and build metadata, as in btop's "1.4.8+commit".
+# eza prints its release version on the second line of a fixed banner.
+# For other tools, check the first line and ignore terminal colors, a leading
+# v and build metadata, as in btop's "1.4.8+commit".
 version_output_names() {
-  awk -v expected="$1" '
+  awk -v expected="$1" -v tool="${2-}" '
+    tool == "eza" {
+      if (NR == 1) header = ($0 == "eza - A modern, maintained replacement for ls")
+      if (NR == 2) found = ($0 == "v" expected " [+git]" || $0 == "v" expected " [-git]")
+      if (NR == 3) footer = ($0 == "https://github.com/eza-community/eza")
+      next
+    }
     NR == 1 {
       gsub(sprintf("%c", 27) "\\[[0-9;]*m", "")
       for (i = 1; i <= NF; i++) {
@@ -512,7 +524,10 @@ version_output_names() {
         if (token == expected) found = 1
       }
     }
-    END { exit !found }
+    END {
+      if (tool == "eza") exit !(NR == 3 && header && found && footer)
+      exit !found
+    }
   '
 }
 
@@ -604,12 +619,13 @@ verify_mise_go_environment() {
 # executables, default selection, version and essential contents.
 verify_tool_installation() {
   local username=$1 home=$2 owner=$3 rust_host=$4 tool version requests role path
-  local context root command executable resolved selected output listing first=''
+  local context root command executable resolved selected output preview listing first=''
   local -a commands
   IFS=$'\t' read -r tool version requests role path <<<"$5" || die "mise for $username: invalid tool row."
   context="mise for $username: $tool@$version"
   root=$(verify_install_root "$home" "$owner" "$tool" "$path") || die "$context: unsafe installation path."
   case $tool in
+    github-cli) commands=(gh) ;;
     python) commands=(python python3 pip) ;;
     rust) commands=(rustc cargo rustup) ;;
     go) commands=(go gofmt) ;;
@@ -663,8 +679,18 @@ verify_tool_installation() {
       for command in "${commands[@]}"; do
         output=$(run_mise_offline "$username" "$home" exec -- "$command" --version) ||
           die "$context: mise exec -- $command --version failed."
-        version_output_names "$version" <<<"$output" ||
+        if ! version_output_names "$version" "$tool" <<<"$output"; then
+          if [[ $tool == eza ]]; then
+            # Show the release banner and quote control characters in one log line.
+            preview=$(LC_ALL=C awk '
+              NR <= 3 { print substr($0, 1, 160) (length($0) > 160 ? "..." : "") }
+              NR == 4 { print "[more lines omitted]"; exit }
+            ' <<<"$output")
+            printf -v preview '%q' "$preview"
+            die "$context: $command --version reported an unexpected banner (expected v$version on line 2): $preview"
+          fi
           die "$context: $command --version reported '${output%%$'\n'*}'."
+        fi
       done
       case $tool in
         bat)

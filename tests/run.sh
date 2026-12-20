@@ -64,8 +64,12 @@ awk '
   }
 ' packages/common.txt packages/llvm.txt
 # mise installs these tools. Dependencies and recommends may still bring them in.
-if grep -Fxn -e bat -e btop -e git-delta -e zoxide packages/common.txt; then
+if grep -Fxn -e bat -e btop -e eza -e fd-find -e fzf -e gh -e git-delta -e vivid -e zoxide packages/common.txt; then
   printf 'packages/common.txt must not list tools that mise installs.\n' >&2
+  exit 1
+fi
+if ! grep -Fxq mc packages/common.txt || ! grep -Fxq perl packages/common.txt; then
+  printf 'packages/common.txt must list mc and perl.\n' >&2
   exit 1
 fi
 # man-db and the GNU Info reader read documentation without the texinfo toolchain.
