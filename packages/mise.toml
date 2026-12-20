@@ -3,12 +3,17 @@ atuin = "latest"
 bat = "latest"
 btop = "latest"
 delta = "latest"
+eza = "latest"
+fd = "latest"
+fzf = "latest"
+github-cli = "latest"
 go = "latest"
 lazydocker = "latest"
 node = "lts"
 python = ["latest", "3.14"]
 rust = { version = "stable", profile = "default", components = ["rust-analyzer", "rust-src", "llvm-tools"] }
 uv = "latest"
+vivid = "latest"
 zoxide = "latest"
 
 [settings]

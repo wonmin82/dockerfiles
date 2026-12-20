@@ -427,6 +427,26 @@ specifiers = ["latest"]
 checksum = "sha256:99ee3d12dc6fb5d3c13b6ffbef4f7f877dc98d3479e702afb82c5bf75c9ff736"
 url = "https://github.com/dandavison/delta/releases/download/0.24.0/delta-0.24.0-aarch64-unknown-linux-gnu.tar.gz"
 
+[[tools.eza]]
+version = "0.23.5"
+backend = "aqua:eza-community/eza"
+specifiers = ["latest"]
+
+[[tools.fd]]
+version = "10.5.2"
+backend = "aqua:sharkdp/fd"
+specifiers = ["latest"]
+
+[[tools.fzf]]
+version = "0.76.0"
+backend = "aqua:junegunn/fzf"
+specifiers = ["latest"]
+
+[[tools.github-cli]]
+version = "2.108.0"
+backend = "aqua:cli/cli"
+specifiers = ["latest"]
+
 [[tools.go]]
 version = "1.27.5"
 backend = "core:go"
@@ -490,6 +510,11 @@ checksum = "sha256:2eefc2d3869caf3d37b709ac7c06b5edf41fedae286a0c0d98f62ee20f898
 url = "https://github.com/astral-sh/uv/releases/download/0.13.17/uv-aarch64-unknown-linux-gnu.tar.gz"
 provenance = "github-attestations"
 
+[[tools.vivid]]
+version = "0.11.1"
+backend = "aqua:sharkdp/vivid"
+specifiers = ["latest"]
+
 [[tools.zoxide]]
 version = "0.11.0"
 backend = "aqua:ajeetdsouza/zoxide"
@@ -526,12 +551,28 @@ rows_case() {
 }
 coincident_case() { mise_tool_rows "$coincident" "$(installed_from "$coincident")" "$home"; }
 malformed_case() { mise_tool_rows "$(jq -c "$1" <<<"$documents")" "$installed" "$home"; }
+expect_row_count() {
+  local name=$1 expected=$2 actual
+  actual=$(awk 'END { print NR }' "$scratch/stdout")
+  if [[ $actual == "$expected" ]]; then
+    report ok "$name"
+  else
+    report fail "$name" "expected $expected rows, got $actual"
+  fi
+}
 
 expect_pass 'accept the manifest with distinct Python versions' rows_case
 expect_output 'select Python latest as the default' $'^python\t3\\.15\\.3\tlatest\tdefault\t'
 expect_output 'keep Python 3.14 as the secondary version' $'^python\t3\\.14\\.4\t3\\.14\tsecondary\t'
 expect_output 'accept the Rust stable channel' $'^rust\tstable\tstable\tdefault\t'
-if [[ $(wc -l <"$scratch/stdout") == 12 ]]; then report ok 'list every tool installation'; else report fail 'list every tool installation' 'unexpected row count'; fi
+expect_output 'keep the canonical github-cli installation key' $'^github-cli\t2\\.108\\.0\tlatest\tdefault\t'
+expect_row_count 'list 17 installations for distinct Python resolutions' 17
+expected_names=$'atuin\nbat\nbtop\ndelta\neza\nfd\nfzf\ngithub-cli\ngo\nlazydocker\nnode\npython\nrust\nuv\nvivid\nzoxide'
+if [[ $(cut -f1 "$scratch/stdout" | sort -u) == "$expected_names" ]]; then
+  report ok 'list the 16 approved tool names'
+else
+  report fail 'list the 16 approved tool names' 'unexpected tool names'
+fi
 # Rows name the installation only, so no log line can read as integrity evidence.
 if awk -F '\t' 'NF != 5 { exit 1 }' "$scratch/stdout"; then
   report ok 'report no artifact or integrity claim in tool rows'
@@ -552,6 +593,7 @@ expect_pass 'accept a digest without a recorded checksum source' \
   rows_case 'del(.lock.tools.zoxide[0]["platforms.linux-arm64"].checksum_source)'
 expect_pass 'share one Python installation for coincident requests' coincident_case
 expect_output 'bind both Python requests to the shared default' $'^python\t3\\.14\\.4\tlatest,3\\.14\tdefault\t'
+expect_row_count 'list 16 installations for coincident Python resolutions' 16
 expect_fail 'reject Python requests in the wrong order' 'configured requests' \
   rows_case '.config.tools.python = ["3.14", "latest"]'
 expect_fail 'reject a Python 3.14 request bound to another minor' 'does not satisfy' \
@@ -568,10 +610,22 @@ expect_fail 'reject an odd Node.js major for the LTS request' 'does not satisfy 
   rows_case '.lock.tools.node[0].version = "25.9.0"'
 expect_fail 'reject a tool missing from the lockfile' 'locked tools' \
   rows_case 'del(.lock.tools.lazydocker)'
+expect_fail 'reject the gh alias in place of the canonical lockfile key' 'locked tools' \
+  rows_case '.lock.tools |= (.gh = .["github-cli"] | del(.["github-cli"]))'
 expect_fail 'reject a malformed lockfile entry' 'go: invalid global lockfile entries' \
   malformed_case '.lock.tools.go[0].specifiers = "latest"'
 expect_fail 'reject an extra configured tool' 'configured tools' \
   rows_case '.config.tools.jq = "latest"'
+expect_fail 'reject a configured tool missing from the manifest' 'configured tools' \
+  rows_case 'del(.config.tools.eza)'
+expect_fail 'reject an extra installed tool' 'installed current tools' \
+  rows_case '' '.gh = .["github-cli"]'
+expect_fail 'reject a missing installed github-cli key' 'installed current tools' \
+  rows_case '' 'del(.["github-cli"])'
+expect_fail 'reject a different github-cli request in the manifest' 'github-cli: configured requests' \
+  rows_case '.config.tools["github-cli"] = "2.108"'
+expect_fail 'reject a github-cli selection for an unbound request' 'is selected for' \
+  rows_case '' '.["github-cli"][0].requested_version = "2.108"'
 expect_fail 'reject a CLI tool installed at another version' 'differ from locked' \
   rows_case '' '.uv[0].version = "0.13.16"'
 expect_fail 'reject an inactive installation' 'is not installed and active' \
@@ -583,6 +637,47 @@ expect_fail 'reject an install path outside the mise data directory' 'unexpected
 expect_fail 'reject a selection for an unbound request' 'is selected for' \
   rows_case '' '.zoxide[0].requested_version = "0.11"'
 
+write_tool() {
+  printf '#!/bin/sh\n%s\n' "$2" >"$1"
+  chmod 0755 "$1"
+}
+
+printf '# system MC and Perl checks\n'
+system_tools_case() {
+  local system_bin=$scratch/system-bin system_prefix tools_stage
+  rm -rf -- "$system_bin"
+  mkdir -p "$system_bin"
+  # shellcheck disable=SC2016 # The fixture scripts expand their own arguments.
+  {
+    write_tool "$system_bin/mc" 'test "$1" = --version && echo "GNU Midnight Commander"'
+    write_tool "$system_bin/perl" 'test "$1" = --version && echo "This is perl"'
+  }
+  case ${1-} in
+    missing_mc) rm -- "$system_bin/mc" ;;
+    non_executable_perl) chmod 0644 "$system_bin/perl" ;;
+    mc_version_failure) write_tool "$system_bin/mc" 'exit 7' ;;
+    perl_version_failure) write_tool "$system_bin/perl" 'exit 7' ;;
+  esac
+  # Run the real tools stage with its fixed paths redirected to fixture files.
+  tools_stage=$(declare -f setup_tools)
+  printf -v system_prefix '%q/' "$system_bin"
+  eval "${tools_stage//\/usr\/bin\//$system_prefix}"
+  # shellcheck disable=SC2329 # The tools stage calls these functions.
+  {
+    dpkg() { printf 'arm64\n'; }
+    bootstrap_mise() { printf 'mock mise bootstrap\n'; }
+  }
+  setup_tools arm64
+}
+expect_pass 'check both system executables before the mise bootstrap' system_tools_case
+expect_output 'run the mocked MC version command' '^GNU Midnight Commander$'
+expect_output 'run the mocked Perl version command' '^This is perl$'
+expect_output 'reach the mocked mise bootstrap' '^mock mise bootstrap$'
+expect_fail 'reject a missing system MC' 'Expected an executable at .*/mc' system_tools_case missing_mc
+expect_fail 'reject a non-executable system Perl' 'Expected an executable at .*/perl' system_tools_case non_executable_perl
+expect_fail 'fail when the MC version command fails' '/mc --version failed' system_tools_case mc_version_failure
+expect_fail 'fail when the Perl version command fails' '/perl --version failed' system_tools_case perl_version_failure
+
 #
 # Installed files, executables and default selections.
 #
@@ -591,15 +686,13 @@ fs_home=$scratch/fs/home/developer
 fs_installs=$fs_home/.local/share/mise/installs
 rust_host=aarch64-unknown-linux-gnu
 toolchain=$fs_home/.rustup/toolchains/stable-$rust_host
-write_tool() {
-  printf '#!/bin/sh\n%s\n' "$2" >"$1"
-  chmod 0755 "$1"
-}
 
 # Recreate the fixture home so that no case sees another case's changes.
 build_tool_tree() {
   rm -rf -- "$scratch/fs"
   mkdir -p "$fs_installs/bat/0.27.0/bin" "$fs_installs/btop/1.4.8/btop/bin" "$fs_installs/btop/1.4.8/btop/themes" \
+    "$fs_installs/eza/0.23.5" "$fs_installs/fd/10.5.2" "$fs_installs/fzf/0.76.0" \
+    "$fs_installs/github-cli/2.108.0/bin" "$fs_installs/vivid/0.11.1" \
     "$fs_installs/uv/0.13.17" "$fs_installs/python/3.15.3/bin" "$fs_installs/python/3.14.4/bin" "$fs_installs/rust" \
     "$fs_home/.cargo/bin" "$fs_home/.local/bin" "$toolchain/bin" "$scratch/fs/system"
   # shellcheck disable=SC2016 # The fixture scripts expand their own variables.
@@ -607,6 +700,17 @@ build_tool_tree() {
     'case $1 in --version) echo "bat ${FAKE_BAT_VERSION:-0.27.0} (979ba22)";; --list-*) echo Default;; esac'
   write_tool "$fs_installs/btop/1.4.8/btop/bin/btop" 'printf "btop version: \033[1m1.4.8\033[0m\nCompiled with: g++\n"'
   : >"$fs_installs/btop/1.4.8/btop/themes/default.theme"
+  # shellcheck disable=SC2016 # The fixture scripts expand their own variables.
+  {
+    write_tool "$fs_installs/eza/0.23.5/eza" 'test "$1" = --version || exit 1
+printf "%s\n" "$FAKE_EZA_OUTPUT"
+exit "$FAKE_EZA_STATUS"'
+    write_tool "$fs_installs/fd/10.5.2/fd" 'test "$1" = --version && echo "fd 10.5.2"'
+    write_tool "$fs_installs/fzf/0.76.0/fzf" 'test "$1" = --version && echo "0.76.0 (abcdef0)"'
+    write_tool "$fs_installs/github-cli/2.108.0/bin/gh" \
+      'test "$1" = --version && printf "%s\n" "gh version 2.108.0 (2026-12-01)" "https://github.com/cli/cli/releases/tag/v2.108.0"'
+    write_tool "$fs_installs/vivid/0.11.1/vivid" 'test "$1" = --version && echo "vivid 0.11.1"'
+  }
   write_tool "$fs_installs/uv/0.13.17/uv" 'echo "uv 0.13.17 (9f1c2b7 2026-12-16)"'
   write_tool "$fs_installs/uv/0.13.17/uvx" 'echo "uv 0.13.17 (9f1c2b7 2026-12-16)"'
   for version in 3.15.3 3.14.4; do
@@ -731,6 +835,16 @@ uv_missing_uvx() {
   tool_case uv 0.13.17 latest default
 }
 
+github_cli_wrong_executable() {
+  mv -- "$fs_installs/github-cli/2.108.0/bin/gh" "$fs_installs/github-cli/2.108.0/bin/github-cli"
+  tool_case github-cli 2.108.0 latest default
+}
+
+eza_output=$'eza - A modern, maintained replacement for ls\nv0.23.5 [+git]\nhttps://github.com/eza-community/eza'
+eza_case() {
+  FAKE_EZA_OUTPUT=$1 FAKE_EZA_STATUS=${2:-0} tool_case eza 0.23.5 latest default
+}
+
 expect_pass 'accept bat with its embedded assets' fresh tool_case bat 0.27.0 latest default
 # The log reports the checks that ran, not artifact authenticity.
 if grep -Fxq "setup: mise for developer: bat@0.27.0: verified default request latest at $fs_installs/bat/0.27.0" \
@@ -740,6 +854,19 @@ else
   report fail 'log the installation check without an integrity claim' 'unexpected log line'
 fi
 expect_pass 'accept btop with its distributed themes' fresh tool_case btop 1.4.8 latest default
+expect_pass 'accept eza with its multiline release banner' fresh eza_case "$eza_output"
+expect_pass 'accept eza with the upstream no-Git feature marker' fresh eza_case "${eza_output/\[+git\]/[-git]}"
+expect_pass 'accept the fd version line' fresh tool_case fd 10.5.2 latest default
+expect_pass 'accept fzf with its release version and revision' fresh tool_case fzf 0.76.0 latest default
+expect_pass 'resolve github-cli to gh and check the gh version line' fresh tool_case github-cli 2.108.0 latest default
+expect_pass 'accept the vivid version line' fresh tool_case vivid 0.11.1 latest default
+expect_fail 'reject github-cli without a gh executable' 'cannot locate gh' fresh github_cli_wrong_executable
+expect_fail 'reject a longer eza version token' 'reported' fresh eza_case "${eza_output/v0.23.5/v0.23.50}"
+expect_fail 'reject an unknown eza version format' 'reported' fresh eza_case "${eza_output/\[+git\]/[unknown]}"
+expect_fail 'reject the eza version under an unknown heading' 'reported' fresh eza_case "${eza_output/eza - A modern/eza - Another}"
+expect_fail 'reject a version after the eza footer' 'reported' fresh eza_case \
+  $'eza - A modern, maintained replacement for ls\nhttps://github.com/eza-community/eza\nv0.23.5 [+git]'
+expect_fail 'reject a failed eza version command even with a matching banner' 'eza --version failed' fresh eza_case "$eza_output" 7
 expect_pass 'accept uv and uvx from one installation' fresh tool_case uv 0.13.17 latest default
 expect_pass 'accept the default Python' fresh tool_case python 3.15.3 latest default
 expect_pass 'accept the secondary Python by explicit version' fresh tool_case python 3.14.4 3.14 secondary

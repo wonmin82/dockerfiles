@@ -712,12 +712,14 @@ Common LLVM commands have unversioned links in `/usr/local/bin`. The distro
 continues to manage `cc`, `c++`, and `ld`.
 
 APT keeps the system packages, including `/usr/bin/python3`, `python3-dev`,
-`python3-venv`, Git, less, and the GNU and LLVM toolchains. `man-db` and the
-GNU Info reader `info` read manual pages and Info documents. The manifest does
-not add the full `texinfo` toolchain. The APT manifest no longer lists `bat`,
-`btop`, `git-delta`, or `zoxide` because mise installs those tools. APT can
-still install them as dependencies or recommends of other packages, and the
-build leaves such packages in place.
+`python3-venv`, Git, less, and the GNU and LLVM toolchains. The common
+manifest explicitly includes Midnight Commander (`mc`) and system `perl`,
+which dotfiles uses for optional pager supervision. `man-db` and the GNU Info
+reader `info` read manual pages and Info documents without the full `texinfo`
+toolchain. The common manifest omits direct APT packages for tools supplied
+by mise, including `bat`, `btop`, `eza`, `fd-find`, `fzf`, `gh`,
+`git-delta`, `vivid`, and `zoxide`. APT can still install those packages
+through dependencies or recommends.
 
 ### mise bootstrap
 
@@ -756,7 +758,7 @@ fallbacks. Rebuild the image to update mise.
 
 ### mise-managed tools
 
-The image installs [the tool manifest](packages/mise.toml) as
+The image installs [the 16-tool manifest](packages/mise.toml) as
 `~/.config/mise/config.toml` for the selected development account, and mise
 installs every tool under that account's home. The manifest uses the official
 registry's short names, so the registry, not this project, chooses each tool's
@@ -778,8 +780,13 @@ with known publication dates for 24 hours.
 | bat | `latest` | `bat` with its built-in syntaxes and themes. |
 | btop | `latest` | `btop`. The release's themes stay in its installation directory. |
 | delta | `latest` | `delta`. The dotfiles Git configuration uses it as the pager when it is on `PATH`. |
+| eza | `latest` | `eza` for directory listings. |
+| fd | `latest` | `fd` for finding files and directories. |
+| fzf | `latest` | `fzf` for fuzzy finding and embedded shell integration. |
+| github-cli | `latest` | GitHub CLI. The registry key is `github-cli` and the executable is `gh`. |
 | lazydocker | `latest` | `lazydocker`. See [lazydocker](#lazydocker). |
 | uv | `latest` | `uv` and `uvx` from the same release. |
+| vivid | `latest` | `vivid` for generating `LS_COLORS`. |
 | zoxide | `latest` | `zoxide`. |
 
 The build first runs `mise lock --global --platform` for `linux-x64` or
@@ -883,6 +890,7 @@ environment:
 ssh -p 11022 developer@127.0.0.1 'mise exec -- uv --version'
 ssh -p 11022 developer@127.0.0.1 'mise exec -- python --version'
 ssh -p 11022 developer@127.0.0.1 'mise exec -- delta --version'
+ssh -p 11022 developer@127.0.0.1 'mise exec -- fzf --version'
 ```
 
 Earlier images installed `batcat`, `btop`, `delta`, and `zoxide` with APT and
@@ -891,6 +899,28 @@ Earlier images installed `batcat`, `btop`, `delta`, and `zoxide` with APT and
 as do scripts, editors, and remote tools that run them over non-interactive
 SSH. The image does not add user directories to the SSH `PATH`, install
 system-wide links or wrappers, or activate mise in every shell.
+
+Ubuntu 24.04's APT fzf 0.44.1 series predates embedded `fzf --zsh` support.
+Ubuntu 26.04's APT fzf 0.67.0 includes it. The image requests fzf from mise
+on both releases so dotfiles can use the same selection policy for its Zsh
+integration. An activated development shell selects the mise executable
+even if APT installs a system copy indirectly. The build provides fzf to the
+development account through mise. Root and tools launched outside that
+environment may have no `fzf` on `PATH`.
+[Ubuntu package versions](https://packages.ubuntu.com/search?keywords=fzf&searchon=names&exact=1) · [Upstream fzf shell integration](https://github.com/junegunn/fzf#setting-up-shell-integration)
+
+In Bash without mise activation or in an external launcher, run these as the
+development account. Vim inherits the tool paths when started with mise.
+
+```bash
+mise exec -- fzf --version
+mise exec -- vim
+```
+
+The old APT package installed its man page and shell resources in Ubuntu's
+system locations. With mise, documentation and other files depend on the
+upstream archive and dotfiles' resource discovery. Use `fzf --help` inside
+the mise environment if `man fzf` cannot find a page.
 
 btop loads bundled themes from `../share/btop/themes` next to its binary or
 from the system theme directories. Its release archive keeps them in
@@ -924,7 +954,7 @@ which this policy does not change. The bootstrap authenticates the installer
 and the installed binary with the mise release key, and APT verifies the
 signed Ubuntu and LLVM repositories.
 
-The same native policy applies to all 11 mise-managed tools. mise and the
+The same native policy applies to all 16 mise-managed tools. mise and the
 backend that the official registry selects verify each artifact. They decide
 which checksums, signatures, and attestations exist and apply. The manifest
 keeps the native settings below, and the build fails unless they come from the
@@ -1007,6 +1037,15 @@ These errors, like other network and verification errors, stop the build with
 mise's message. The build does not retry, pass a token, turn off verification,
 or bypass TLS to avoid them. Build again later or from another network.
 
+GitHub CLI authentication is an explicit user action inside the running
+container. If you choose to authenticate, run `mise exec -- gh auth login`
+as the development account. The build verifies `gh` with `--version` and
+imports no host GitHub credentials or tokens. After login, mise can use
+tokens in the container's readable gh `hosts.yml` through its native
+credential discovery, for example during tool updates. Recreating the
+container discards credentials stored only in its writable layer.
+[mise GitHub credential discovery](https://mise.jdx.dev/dev-tools/github-tokens.html#cli-logins)
+
 ### Dotfiles, build cache, and updates
 
 Every `build` resolves the current [dotfiles main](https://github.com/wonmin82/dotfiles),
@@ -1017,13 +1056,24 @@ with the selected account's UID, GID, and home. The checkout stays at
 The dotfiles SHA does not pin those plugin revisions. The standard build
 can reuse earlier mise and tool layers when the dotfiles revision changes.
 
+Once the Catppuccin integration is available in the installed dotfiles main
+revision, use `update-themes` explicitly from interactive Dotfiles Zsh, or
+run `update-lscolors`, `update-themes delta`, and `update-themes atuin`
+individually. The build and first login do not run these commands. Atuin theme
+selection is a user choice. To use a custom Midnight Commander skin, follow
+its skin instructions and select it manually in MC.
+[Dotfiles Catppuccin integration](https://github.com/wonmin82/dotfiles/pull/58)
+
 The tool layer checks the effective mise policy, the global config and
 lockfile, each request's locked and installed version, user-owned installation
 paths and executables, default selections, Python modules and headers, Rust
 components and the stable toolchain, the Go environment, `uv` and `uvx`, and
-bat and btop resources. The checks run mise offline with automatic
-installation disabled and use the lockfile's resolution, so they never resolve
-`latest` again or install anything. They fail if the config or lockfile
+bat and btop resources. The new CLI tools use basic installation, executable
+selection, and version checks. After aptitude verifies package status, the
+system tools stage only checks that `/usr/bin/mc` and `/usr/bin/perl` are
+executable and that each `--version` exits successfully. The mise checks run
+offline with automatic installation disabled and reuse the lockfile's
+resolved versions. They fail if the config or lockfile
 changes. The dotfiles layer compares the config's and lockfile's identity,
 path, contents, ownership, and permissions before and after installation,
 then repeats every tool check.
@@ -1047,8 +1097,9 @@ Rebuild the image to update mise itself. In a running container,
 `mise upgrade` updates the tools within their requests and refreshes the
 lockfile.
 
-A rebuilt tag leaves an existing container on its original image ID. After
-backing up or pushing your work, replace the container to use the new image:
+The package changes apply when you rebuild the image. A rebuilt tag leaves an
+existing container on its original image ID. After backing up or pushing
+your work, explicitly replace the container to use the new image:
 
 ```bash
 ./scripts/docker-env.sh docker stop
@@ -1095,8 +1146,9 @@ mise's default version service. It also runs offline fixture tests for the
 mise bootstrap's key, signature, installer, and digest checks, the native
 verification settings, failures of `mise lock` and `mise install`, the tool
 and lockfile checks, installed paths and default selections, and the config
-and lockfile state checks. The fixtures replace network, GnuPG, installer, and
-mise commands with shell functions.
+and lockfile state checks. The fixtures cover 17 or 16 installations depending
+on the Python resolutions and use stand-ins for MC, Perl, network access,
+GnuPG, the installer, and mise.
 It fails on missing tools and runs without network access, Docker, or code
 changes. GitHub Actions prepares pinned validators on its ephemeral hosted
 runner and invokes the same script for pull requests, main pushes, and manual
@@ -1115,4 +1167,7 @@ installation, the mise bootstrap's signature and digest checks, mise's native
 verification results, tool activation and runtime compatibility, interactive
 Zsh with the dotfiles manual, Info, and completion paths, non-interactive SSH
 with `mise exec`, Docker cache behavior, image size, and setup time require
-separate runtime verification.
+separate runtime verification. Maintainers can also verify fzf widgets and
+Vim integration, fd searches, eza listings, vivid color output, Perl pager
+supervision, and MC skin and directory behavior. Authenticated gh operations
+are available after the user chooses to log in inside a running container.

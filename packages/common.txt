@@ -12,7 +12,6 @@ cscope
 doxygen
 file
 flex
-fzf
 g++
 gcc
 gdb
@@ -39,12 +38,14 @@ locales
 man-db
 manpages
 manpages-dev
+mc
 moreutils
 ncurses-term
 ninja-build
 nmap
 openssh-client
 openssh-server
+perl
 pkg-config
 procps
 python3
