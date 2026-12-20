@@ -644,7 +644,9 @@ write_tool() {
 
 printf '# system MC and Perl checks\n'
 system_tools_case() {
-  local system_bin=$scratch/system-bin system_prefix tools_stage
+  local system_bin=$scratch/system-bin system_prefix tools_stage fixture_stage fixture_loop
+  local system_loop='for executable in /usr/bin/mc /usr/bin/perl;'
+  local eval_probe=$'printf "evaluated invalid tools stage\\n"\n'
   rm -rf -- "$system_bin"
   mkdir -p "$system_bin"
   # shellcheck disable=SC2016 # The fixture scripts expand their own arguments.
@@ -657,26 +659,57 @@ system_tools_case() {
     non_executable_perl) chmod 0644 "$system_bin/perl" ;;
     mc_version_failure) write_tool "$system_bin/mc" 'exit 7' ;;
     perl_version_failure) write_tool "$system_bin/perl" 'exit 7' ;;
+    missing_stage) unset -f setup_tools ;;
   esac
-  # Run the real tools stage with its fixed paths redirected to fixture files.
-  tools_stage=$(declare -f setup_tools)
+  tools_stage=$(declare -f setup_tools) || die 'System tools fixture: could not read setup_tools.'
   printf -v system_prefix '%q/' "$system_bin"
-  eval "${tools_stage//\/usr\/bin\//$system_prefix}"
+  fixture_loop="for executable in ${system_prefix}mc ${system_prefix}perl;"
+  if [[ ${1-} == missing_system_paths ]]; then
+    tools_stage=$eval_probe${tools_stage/"$system_loop"/"$fixture_loop"}
+  fi
+  # Redirect only the known loop and reject unexpected absolute system paths.
+  [[ $tools_stage == *"$system_loop"* ]] || die 'System tools fixture: expected both fixed paths in the setup_tools loop.'
+  fixture_stage=${tools_stage/"$system_loop"/"$fixture_loop"}
+  case ${1-} in
+    incomplete_redirection)
+      fixture_stage=$eval_probe${fixture_stage/"${system_prefix}perl"/"${system_prefix}missing-perl"}
+      ;;
+    remaining_host_path)
+      fixture_stage=$eval_probe$fixture_stage$'\n# Unredirected /usr/bin/perl'
+      ;;
+  esac
+  [[ $fixture_stage == *"$fixture_loop"* && $fixture_stage != *'/usr/bin/'* ]] ||
+    die 'System tools fixture: unsafe MC or Perl path after redirection.'
+
   # shellcheck disable=SC2329 # The tools stage calls these functions.
   {
     dpkg() { printf 'arm64\n'; }
     bootstrap_mise() { printf 'mock mise bootstrap\n'; }
   }
+  eval "$fixture_stage" || die 'System tools fixture: could not define the redirected tools stage.'
   setup_tools arm64
 }
+
+expect_system_tools_failure() {
+  local name=$1
+  expect_fail "$name" "$2" system_tools_case "$3"
+  if grep -Eq '^(evaluated invalid tools stage|mock mise bootstrap)$' "$scratch/stdout"; then
+    report fail "$name" 'evaluated an invalid definition or reached mise bootstrap'
+  fi
+}
+
 expect_pass 'check both system executables before the mise bootstrap' system_tools_case
 expect_output 'run the mocked MC version command' '^GNU Midnight Commander$'
 expect_output 'run the mocked Perl version command' '^This is perl$'
 expect_output 'reach the mocked mise bootstrap' '^mock mise bootstrap$'
-expect_fail 'reject a missing system MC' 'Expected an executable at .*/mc' system_tools_case missing_mc
-expect_fail 'reject a non-executable system Perl' 'Expected an executable at .*/perl' system_tools_case non_executable_perl
-expect_fail 'fail when the MC version command fails' '/mc --version failed' system_tools_case mc_version_failure
-expect_fail 'fail when the Perl version command fails' '/perl --version failed' system_tools_case perl_version_failure
+expect_system_tools_failure 'reject a missing system MC' 'Expected an executable at .*/mc' missing_mc
+expect_system_tools_failure 'reject a non-executable system Perl' 'Expected an executable at .*/perl' non_executable_perl
+expect_system_tools_failure 'fail when the MC version command fails' '/mc --version failed' mc_version_failure
+expect_system_tools_failure 'fail when the Perl version command fails' '/perl --version failed' perl_version_failure
+expect_system_tools_failure 'reject an unavailable tools stage definition' 'could not read setup_tools' missing_stage
+expect_system_tools_failure 'reject a definition without the expected system paths' 'expected both fixed paths' missing_system_paths
+expect_system_tools_failure 'reject incomplete fixture path redirection' 'unsafe MC or Perl path' incomplete_redirection
+expect_system_tools_failure 'reject a remaining system path' 'unsafe MC or Perl path' remaining_host_path
 
 #
 # Installed files, executables and default selections.
@@ -844,6 +877,11 @@ eza_output=$'eza - A modern, maintained replacement for ls\nv0.23.5 [+git]\nhttp
 eza_case() {
   FAKE_EZA_OUTPUT=$1 FAKE_EZA_STATUS=${2:-0} tool_case eza 0.23.5 latest default
 }
+eza_long_output() {
+  local padding
+  printf -v padding '%200s' ''
+  eza_case "$eza_output${padding}omitted-line-tail"$'\nextra-banner-line'
+}
 
 expect_pass 'accept bat with its embedded assets' fresh tool_case bat 0.27.0 latest default
 # The log reports the checks that ran, not artifact authenticity.
@@ -861,11 +899,20 @@ expect_pass 'accept fzf with its release version and revision' fresh tool_case f
 expect_pass 'resolve github-cli to gh and check the gh version line' fresh tool_case github-cli 2.108.0 latest default
 expect_pass 'accept the vivid version line' fresh tool_case vivid 0.11.1 latest default
 expect_fail 'reject github-cli without a gh executable' 'cannot locate gh' fresh github_cli_wrong_executable
-expect_fail 'reject a longer eza version token' 'reported' fresh eza_case "${eza_output/v0.23.5/v0.23.50}"
+expect_fail 'report the expected and observed eza versions' 'expected v0\.23\.5 on line 2.*v0\.23\.50' \
+  fresh eza_case "${eza_output/v0.23.5/v0.23.50}"
 expect_fail 'reject an unknown eza version format' 'reported' fresh eza_case "${eza_output/\[+git\]/[unknown]}"
 expect_fail 'reject the eza version under an unknown heading' 'reported' fresh eza_case "${eza_output/eza - A modern/eza - Another}"
 expect_fail 'reject a version after the eza footer' 'reported' fresh eza_case \
   $'eza - A modern, maintained replacement for ls\nhttps://github.com/eza-community/eza\nv0.23.5 [+git]'
+expect_fail 'report the eza header when the version line is missing' 'expected v0\.23\.5 on line 2.*eza' \
+  fresh eza_case "${eza_output%%$'\n'*}"
+expect_fail 'reject an oversized eza banner and report truncation' 'more lines omitted' fresh eza_long_output
+if grep -Eq 'omitted-line-tail|extra-banner-line' "$scratch/stderr"; then
+  report fail 'bound the eza diagnostic preview' 'reported text beyond the preview limits'
+else
+  report ok 'bound the eza diagnostic preview'
+fi
 expect_fail 'reject a failed eza version command even with a matching banner' 'eza --version failed' fresh eza_case "$eza_output" 7
 expect_pass 'accept uv and uvx from one installation' fresh tool_case uv 0.13.17 latest default
 expect_pass 'accept the default Python' fresh tool_case python 3.15.3 latest default
@@ -873,7 +920,7 @@ expect_pass 'accept the secondary Python by explicit version' fresh tool_case py
 expect_pass 'accept the Rust stable toolchain through the Cargo link' fresh tool_case rust stable stable default
 expect_fail 'reject a default that falls back to a system executable' 'the default bat is' fresh bat_fallback
 expect_fail 'reject an executable that links outside its installation' 'not a user-owned executable' fresh bat_escape
-expect_fail 'reject a version command that reports another version' 'reported' fresh bat_version
+expect_fail 'keep the existing diagnostic for another bat version' "bat --version reported 'bat 0\.26\.0 \(979ba22\)'\." fresh bat_version
 expect_fail 'reject files owned by another account' 'Unexpected ownership' fresh bat_owner
 expect_fail 'reject btop without its distributed themes' 'themes are missing' fresh btop_themes
 expect_fail 'reject a missing uvx executable' 'cannot locate uvx' fresh uv_missing_uvx

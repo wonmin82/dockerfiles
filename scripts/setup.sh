@@ -619,7 +619,7 @@ verify_mise_go_environment() {
 # executables, default selection, version and essential contents.
 verify_tool_installation() {
   local username=$1 home=$2 owner=$3 rust_host=$4 tool version requests role path
-  local context root command executable resolved selected output listing first=''
+  local context root command executable resolved selected output preview listing first=''
   local -a commands
   IFS=$'\t' read -r tool version requests role path <<<"$5" || die "mise for $username: invalid tool row."
   context="mise for $username: $tool@$version"
@@ -679,8 +679,18 @@ verify_tool_installation() {
       for command in "${commands[@]}"; do
         output=$(run_mise_offline "$username" "$home" exec -- "$command" --version) ||
           die "$context: mise exec -- $command --version failed."
-        version_output_names "$version" "$tool" <<<"$output" ||
+        if ! version_output_names "$version" "$tool" <<<"$output"; then
+          if [[ $tool == eza ]]; then
+            # Show the release banner and quote control characters in one log line.
+            preview=$(LC_ALL=C awk '
+              NR <= 3 { print substr($0, 1, 160) (length($0) > 160 ? "..." : "") }
+              NR == 4 { print "[more lines omitted]"; exit }
+            ' <<<"$output")
+            printf -v preview '%q' "$preview"
+            die "$context: $command --version reported an unexpected banner (expected v$version on line 2): $preview"
+          fi
           die "$context: $command --version reported '${output%%$'\n'*}'."
+        fi
       done
       case $tool in
         bat)
