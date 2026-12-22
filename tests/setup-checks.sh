@@ -651,10 +651,15 @@ system_tools_case() {
   mkdir -p "$system_bin"
   # shellcheck disable=SC2016 # The fixture scripts expand their own arguments.
   {
-    write_tool "$system_bin/mc" 'test "$1" = --version && echo "GNU Midnight Commander"'
-    write_tool "$system_bin/perl" 'test "$1" = --version && echo "This is perl"'
+    write_tool "$system_bin/mc" \
+      'test "$1" = --version && test "$(printenv TERM)" = dumb && echo "GNU Midnight Commander"'
+    write_tool "$system_bin/perl" \
+      'test "$1" = --version && printf "This is perl (TERM=%s)\n" "$(printenv TERM || printf "<unset>")"'
   }
+  export TERM=fixture-terminal
   case ${1-} in
+    unset_term) unset TERM ;;
+    empty_term) export TERM= ;;
     missing_mc) rm -- "$system_bin/mc" ;;
     non_executable_perl) chmod 0644 "$system_bin/perl" ;;
     mc_version_failure) write_tool "$system_bin/mc" 'exit 7' ;;
@@ -684,24 +689,37 @@ system_tools_case() {
   # shellcheck disable=SC2329 # The tools stage calls these functions.
   {
     dpkg() { printf 'arm64\n'; }
-    bootstrap_mise() { printf 'mock mise bootstrap\n'; }
+    bootstrap_mise() { printf 'mock mise bootstrap (TERM=%s)\n' "$(printenv TERM || printf '<unset>')"; }
   }
   eval "$fixture_stage" || die 'System tools fixture: could not define the redirected tools stage.'
   setup_tools arm64
 }
 
+expect_system_tools_success() {
+  local name=$1 expected_term=$3 expected_output
+  run_case system_tools_case "$2"
+  printf -v expected_output 'GNU Midnight Commander\nThis is perl (TERM=%s)\nmock mise bootstrap (TERM=%s)' \
+    "$expected_term" "$expected_term"
+  if ((case_status != 0)); then
+    report fail "$name" "exited with $case_status"
+  elif [[ $(<"$scratch/stdout") != "$expected_output" ]]; then
+    report fail "$name" 'unexpected tool output or TERM environment'
+  else
+    report ok "$name"
+  fi
+}
+
 expect_system_tools_failure() {
   local name=$1
   expect_fail "$name" "$2" system_tools_case "$3"
-  if grep -Eq '^(evaluated invalid tools stage|mock mise bootstrap)$' "$scratch/stdout"; then
+  if grep -Eq '^(evaluated invalid tools stage$|mock mise bootstrap )' "$scratch/stdout"; then
     report fail "$name" 'evaluated an invalid definition or reached mise bootstrap'
   fi
 }
 
-expect_pass 'check both system executables before the mise bootstrap' system_tools_case
-expect_output 'run the mocked MC version command' '^GNU Midnight Commander$'
-expect_output 'run the mocked Perl version command' '^This is perl$'
-expect_output 'reach the mocked mise bootstrap' '^mock mise bootstrap$'
+expect_system_tools_success 'check system tools with TERM unset' unset_term '<unset>'
+expect_system_tools_success 'check system tools with TERM empty' empty_term ''
+expect_system_tools_success 'preserve inherited TERM for Perl and mise bootstrap' inherited_term fixture-terminal
 expect_system_tools_failure 'reject a missing system MC' 'Expected an executable at .*/mc' missing_mc
 expect_system_tools_failure 'reject a non-executable system Perl' 'Expected an executable at .*/perl' non_executable_perl
 expect_system_tools_failure 'fail when the MC version command fails' '/mc --version failed' mc_version_failure
