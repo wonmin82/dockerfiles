@@ -288,7 +288,12 @@ setup_tools() {
   [[ $actual == "$arch" ]] || die "mise bootstrap: target architecture $arch differs from the image architecture $actual."
   for executable in /usr/bin/mc /usr/bin/perl; do
     [[ -f $executable && -x $executable ]] || die "Expected an executable at $executable."
-    "$executable" --version || die "$executable --version failed."
+    if [[ ${executable##*/} == mc ]]; then
+      # MC checks TERM before reporting its version.
+      TERM=dumb "$executable" --version || die "$executable --version failed."
+    else
+      "$executable" --version || die "$executable --version failed."
+    fi
   done
   bootstrap_mise "$arch" /usr/local/bin/mise
 }
