@@ -891,14 +891,14 @@ github_cli_wrong_executable() {
   tool_case github-cli 2.108.0 latest default
 }
 
-eza_output=$'eza - A modern, maintained replacement for ls\nv0.23.5 [+git]\nhttps://github.com/eza-community/eza'
+eza_output=$'eza eza - A modern, maintained replacement for ls\nv0.23.5 [+git]\nhttps://github.com/eza-community/eza'
 eza_case() {
   FAKE_EZA_OUTPUT=$1 FAKE_EZA_STATUS=${2:-0} tool_case eza 0.23.5 latest default
 }
 eza_long_output() {
-  local padding
-  printf -v padding '%200s' ''
-  eza_case "$eza_output${padding}omitted-line-tail"$'\nextra-banner-line'
+  local preview_line
+  printf -v preview_line '%-160s' "${eza_output##*$'\n'}"$'\r'
+  eza_case "${eza_output%%$'\n'*}"$'\nv0.23.50 [+git]\n'"${preview_line}omitted-line-tail"$'\nextra-banner-line'
 }
 
 expect_pass 'accept bat with its embedded assets' fresh tool_case bat 0.27.0 latest default
@@ -910,8 +910,13 @@ else
   report fail 'log the installation check without an integrity claim' 'unexpected log line'
 fi
 expect_pass 'accept btop with its distributed themes' fresh tool_case btop 1.4.8 latest default
-expect_pass 'accept eza with its multiline release banner' fresh eza_case "$eza_output"
+expect_pass 'accept the upstream eza banner with a double prefix' fresh eza_case "$eza_output"
+expect_pass 'accept eza with a single prefix' fresh eza_case "${eza_output#eza }"
 expect_pass 'accept eza with the upstream no-Git feature marker' fresh eza_case "${eza_output/\[+git\]/[-git]}"
+expect_pass 'accept eza with a different heading description' fresh eza_case "${eza_output/A modern, maintained replacement for ls/A directory listing tool}"
+expect_pass 'accept eza with a different project URL' fresh eza_case "${eza_output/eza-community\/eza/example\/eza}"
+expect_pass 'accept eza without a project URL' fresh eza_case "${eza_output%$'\n'*}"
+expect_pass 'accept additional eza information after the version line' fresh eza_case "$eza_output"$'\nAdditional build information'
 expect_pass 'accept the fd version line' fresh tool_case fd 10.5.2 latest default
 expect_pass 'accept fzf with its release version and revision' fresh tool_case fzf 0.76.0 latest default
 expect_pass 'resolve github-cli to gh and check the gh version line' fresh tool_case github-cli 2.108.0 latest default
@@ -919,13 +924,17 @@ expect_pass 'accept the vivid version line' fresh tool_case vivid 0.11.1 latest 
 expect_fail 'reject github-cli without a gh executable' 'cannot locate gh' fresh github_cli_wrong_executable
 expect_fail 'report the expected and observed eza versions' 'expected v0\.23\.5 on line 2.*v0\.23\.50' \
   fresh eza_case "${eza_output/v0.23.5/v0.23.50}"
-expect_fail 'reject an unknown eza version format' 'reported' fresh eza_case "${eza_output/\[+git\]/[unknown]}"
-expect_fail 'reject the eza version under an unknown heading' 'reported' fresh eza_case "${eza_output/eza - A modern/eza - Another}"
+expect_fail 'reject an eza version without the v prefix' 'reported' fresh eza_case "${eza_output/v0.23.5/0.23.5}"
+expect_fail 'reject an unknown eza Git feature marker' 'reported' fresh eza_case "${eza_output/\[+git\]/[unknown]}"
+expect_fail 'reject an eza version after a blank second line' 'reported' fresh eza_case "${eza_output/$'\n'/$'\n\n'}"
 expect_fail 'reject a version after the eza footer' 'reported' fresh eza_case \
-  $'eza - A modern, maintained replacement for ls\nhttps://github.com/eza-community/eza\nv0.23.5 [+git]'
+  "${eza_output%%$'\n'*}"$'\n'"${eza_output##*$'\n'}"$'\nv0.23.5 [+git]'
 expect_fail 'report the eza header when the version line is missing' 'expected v0\.23\.5 on line 2.*eza' \
   fresh eza_case "${eza_output%%$'\n'*}"
-expect_fail 'reject an oversized eza banner and report truncation' 'more lines omitted' fresh eza_long_output
+expect_fail 'report the expected and observed eza versions in a long banner' 'expected v0\.23\.5 on line 2.*v0\.23\.50' \
+  fresh eza_long_output
+expect_stderr 'mark a truncated eza line and omitted extra lines' '...\n[more lines omitted]'
+expect_stderr 'shell-quote control characters in the eza preview' 'https://github.com/eza-community/eza\r'
 if grep -Eq 'omitted-line-tail|extra-banner-line' "$scratch/stderr"; then
   report fail 'bound the eza diagnostic preview' 'reported text beyond the preview limits'
 else

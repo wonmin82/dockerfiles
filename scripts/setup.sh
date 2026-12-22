@@ -509,15 +509,13 @@ verify_user_executable() {
   printf '%s\n' "$resolved"
 }
 
-# eza prints its release version on the second line of a fixed banner.
+# For eza, match the complete second line, including the Git feature marker.
 # For other tools, check the first line and ignore terminal colors, a leading
 # v and build metadata, as in btop's "1.4.8+commit".
 version_output_names() {
   awk -v expected="$1" -v tool="${2-}" '
     tool == "eza" {
-      if (NR == 1) header = ($0 == "eza - A modern, maintained replacement for ls")
       if (NR == 2) found = ($0 == "v" expected " [+git]" || $0 == "v" expected " [-git]")
-      if (NR == 3) footer = ($0 == "https://github.com/eza-community/eza")
       next
     }
     NR == 1 {
@@ -529,10 +527,7 @@ version_output_names() {
         if (token == expected) found = 1
       }
     }
-    END {
-      if (tool == "eza") exit !(NR == 3 && header && found && footer)
-      exit !found
-    }
+    END { exit !found }
   '
 }
 
